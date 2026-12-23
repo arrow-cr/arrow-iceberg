@@ -192,7 +192,7 @@ module Arrow
             return caller_ctx
           end
           return nil unless caller_ctx == Fiber::ExecutionContext.default
-          max_workers = Math.min(Fiber::ExecutionContext.default_workers_count, 8)
+          max_workers = Math.min(Fiber::ExecutionContext.default_workers_count, 16)
           return nil if max_workers <= 1
 
           if existing = @@ctx.get(:acquire)
@@ -341,11 +341,12 @@ module Arrow
         String.build { |io| describe(io) }
       end
 
-      private def load_position_deletes(pool : Arrow::MemoryPool) : Hash(String, Set(Int64))?
+      private def load_position_deletes(pool : Arrow::MemoryPool) : Hash(String, Array(Int64))?
         pos_files = @delete_files.select(&.position_deletes?)
         return nil if pos_files.empty?
 
-        deleted = Hash(String, Set(Int64)).new
+        deleted = Hash(String, Array(Int64)).new
+        unsorted = Hash(String, Bool).new
         pos_files.each do |df|
           full_path = IcebergTable.resolve_store_path(@table_path, df.file_path)
           batches = Arrow::Parquet::Reader.read_all(@store, full_path, pool: pool)
@@ -353,26 +354,84 @@ module Arrow
             batches.each do |batch|
               fp_col = batch["file_path"].as(Arrow::Utf8ViewArray)
               pos_col = batch["pos"].as(Arrow::Int64Array)
-              batch.row_count.times do |i|
-                next if fp_col.null?(i) || pos_col.null?(i)
-                fp = String.new(fp_col.raw_bytes(i))
-                pos = pos_col.raw_value(i)
-                set = deleted[fp]? || (deleted[fp] = Set(Int64).new)
-                set << pos
+              nrows = batch.row_count
+              next if nrows == 0
+              fp_has_nulls = !fp_col.validity.nil? && fp_col.null_count > 0
+              pos_has_nulls = !pos_col.validity.nil? && pos_col.null_count > 0
+              pos_ptr = pos_col.values_ptr
+              vptr = fp_col.views_ptr
+              buf_ptrs = fp_col.data_buffers.map(&.data_ptr)
+              bptrs = buf_ptrs.to_unsafe
+
+              last_fp : String? = nil
+              last_arr : Array(Int64)? = nil
+              last_pos = Int64::MIN
+              last_unsorted = false
+
+              i = 0
+              while i < nrows
+                if (fp_has_nulls && fp_col.null?(i)) || (pos_has_nulls && pos_col.null?(i))
+                  i += 1
+                  next
+                end
+
+                vp = vptr + i
+                slen = vp.value.length
+                src = if slen <= Arrow::StringView::INLINE_MAX_LEN
+                        vp.as(Pointer(UInt8)) + 4
+                      else
+                        bptrs[vp.value.buffer_index] + vp.value.buffer_offset
+                      end
+
+                arr = if (lfp = last_fp) && lfp.bytesize == slen &&
+                         (slen == 0 || Arrow::AlignedLibC.memcmp(lfp.to_unsafe.as(Void*), src.as(Void*), slen.to_u64) == 0)
+                        last_arr.not_nil!
+                      else
+                        if lfp = last_fp
+                          unsorted[lfp] = true if last_unsorted
+                        end
+                        fp = String.new(Bytes.new(src, slen))
+                        a = deleted[fp]? || (deleted[fp] = Array(Int64).new(64))
+                        last_fp = fp
+                        last_arr = a
+                        last_pos = a.empty? ? Int64::MIN : a.last
+                        last_unsorted = unsorted[fp]? || false
+                        a
+                      end
+
+                pos = pos_ptr[i]
+                if pos <= last_pos
+                  last_unsorted = true
+                else
+                  last_pos = pos
+                end
+                arr << pos
+                i += 1
+              end
+              if lfp = last_fp
+                unsorted[lfp] = true if last_unsorted
               end
             end
           ensure
             batches.each(&.release)
           end
         end
-        deleted.empty? ? nil : deleted
+
+        return nil if deleted.empty?
+        deleted.each do |fp, arr|
+          if unsorted[fp]?
+            arr.sort!
+            arr.uniq!
+          end
+        end
+        deleted
       end
 
       protected def self.lookup_position_deletes(
-        pos_deletes : Hash(String, Set(Int64))?,
+        pos_deletes : Hash(String, Array(Int64))?,
         table_path : String,
         df : DataFile,
-      ) : Set(Int64)?
+      ) : Array(Int64)?
         return nil unless pos_deletes
         pos_deletes[df.file_path]? ||
           pos_deletes[IcebergTable.resolve_store_path(table_path, df.file_path)]? ||
@@ -382,7 +441,7 @@ module Arrow
       protected def self.apply_position_deletes(
         batch : Arrow::RecordBatch,
         rg_start_row : Int64,
-        deleted_positions : Set(Int64)?,
+        deleted_positions : Array(Int64)?,
         pool : Arrow::MemoryPool,
       ) : Arrow::RecordBatch?
         return batch unless deleted_positions && !deleted_positions.empty?
@@ -390,33 +449,61 @@ module Arrow
         row_count = batch.row_count
         return batch if row_count == 0
 
-        # Fast check: see if any row in this row group is deleted
-        any_deleted = false
-        row_count.times do |i|
-          if deleted_positions.includes?(rg_start_row + i.to_i64)
-            any_deleted = true
-            break
-          end
-        end
-        return batch unless any_deleted
+        rg_end = rg_start_row + row_count.to_i64
+        # O(log D) binary search for first deleted position >= rg_start_row
+        start_idx = deleted_positions.bsearch_index { |p| p >= rg_start_row }
+        return batch unless start_idx
 
-        kept = Array(UInt32).new(row_count)
-        row_count.times do |i|
-          kept << i.to_u32 unless deleted_positions.includes?(rg_start_row + i.to_i64)
+        dptr = deleted_positions.to_unsafe
+        dlen = deleted_positions.size
+        return batch if dptr[start_idx] >= rg_end
+
+        # Find end_idx of deleted positions strictly within [rg_start_row, rg_end)
+        end_idx = start_idx + 1
+        while end_idx < dlen && dptr[end_idx] < rg_end
+          end_idx += 1
         end
 
-        if kept.empty?
+        del_in_rg = end_idx - start_idx
+        surviving = row_count - del_in_rg
+        if surviving <= 0
           batch.release
           return nil
         end
 
-        sel = Arrow::SelectionVector.from_indices(kept, pool: pool)
+        # Build SelectionVector directly into pool-allocated AlignedBuffer using branchless run-fill!
+        buf = Arrow::AlignedBuffer.allocate(surviving.to_i64 * sizeof(UInt32).to_i64, pool: pool, zero: false)
+        sel : Arrow::SelectionVector? = nil
         begin
+          out_ptr = buf.data_ptr.as(Pointer(UInt32))
+          out_i = 0
+          cursor = 0
+          di = start_idx
+          while di < end_idx
+            del_local = (dptr[di] - rg_start_row).to_i32
+            while cursor < del_local
+              out_ptr[out_i] = cursor.to_u32
+              out_i += 1
+              cursor += 1
+            end
+            cursor = del_local + 1
+            di += 1
+          end
+          while cursor < row_count
+            out_ptr[out_i] = cursor.to_u32
+            out_i += 1
+            cursor += 1
+          end
+
+          sel = Arrow::SelectionVector.new(buf, out_i)
           filtered = batch.with_selection(sel)
           batch.release
           filtered
+        rescue ex
+          buf.release unless sel
+          raise ex
         ensure
-          sel.release
+          sel.try(&.release)
         end
       end
 
@@ -598,7 +685,7 @@ module Arrow
       @table_path : String
       @full_schema : Arrow::Schema
       @active_files : Array(DataFile)
-      @pos_deletes : Hash(String, Set(Int64))?
+      @pos_deletes : Hash(String, Array(Int64))?
       @projection : Array(Int32)?
       @parquet_predicates : Array(Arrow::Parquet::RowGroupPredicate)
       @limit : Int64?
@@ -617,7 +704,7 @@ module Arrow
       @cur_out_map : Array(Int32?)? = nil
       @cur_rgs : Array({Arrow::Parquet::RowGroupMeta, Int64})? = nil
       @cur_rg_idx : Int32 = 0
-      @cur_file_deletes : Set(Int64)? = nil
+      @cur_file_deletes : Array(Int64)? = nil
       @narrow_projection : Bool
 
       def initialize(
@@ -626,7 +713,7 @@ module Arrow
         @full_schema : Arrow::Schema,
         @schema : Arrow::Schema,
         @active_files : Array(DataFile),
-        @pos_deletes : Hash(String, Set(Int64))?,
+        @pos_deletes : Hash(String, Array(Int64))?,
         @projection : Array(Int32)?,
         @parquet_predicates : Array(Arrow::Parquet::RowGroupPredicate),
         @limit : Int64?,
@@ -773,14 +860,18 @@ module Arrow
 
       private def emit_null_only_batch(
         num_rows : Int64,
-        file_deletes : Set(Int64)?,
+        file_deletes : Array(Int64)?,
         limit : Int64?,
       ) : Arrow::RecordBatch?
         return nil if num_rows <= 0_i64
         effective_rows = num_rows
         if del = file_deletes
-          del_in_file = del.count { |p| p >= 0_i64 && p < num_rows }
-          effective_rows = Math.max(0_i64, num_rows - del_in_file.to_i64)
+          lo = del.bsearch_index { |p| p >= 0_i64 }
+          if lo
+            hi = del.bsearch_index { |p| p >= num_rows } || del.size
+            del_in_file = hi - lo
+            effective_rows = Math.max(0_i64, num_rows - del_in_file.to_i64)
+          end
         end
         effective_rows = Math.min(effective_rows, limit - @emitted) if limit
         return nil if effective_rows <= 0_i64
@@ -811,7 +902,7 @@ module Arrow
           full_schema : Arrow::Schema,
           out_schema : Arrow::Schema,
           active_files : Array(DataFile),
-          pos_deletes : Hash(String, Set(Int64))?,
+          pos_deletes : Hash(String, Array(Int64))?,
           projection : Array(Int32)?,
           parquet_predicates : Array(Arrow::Parquet::RowGroupPredicate),
           meta_cache : ParquetMetaCache?,
@@ -819,7 +910,7 @@ module Arrow
           cancellation : Arrow::CancellationToken,
           pctx : Fiber::ExecutionContext::Parallel,
         ) : ParallelIcebergStream
-          worker_count = Math.min(active_files.size, Math.min(pctx.capacity, 8))
+          worker_count = Math.min(active_files.size, Math.min(pctx.capacity, 16))
           ch_cap = Math.max(8, worker_count * 2)
           ch = Channel(ChannelItem).new(ch_cap)
           done = WaitGroup.new(worker_count)
@@ -856,8 +947,11 @@ module Arrow
                     if !any_present
                       rows = meta.num_rows
                       if del = file_deletes
-                        del_in_file = del.count { |p| p >= 0_i64 && p < rows }
-                        rows = Math.max(0_i64, rows - del_in_file.to_i64)
+                        lo = del.bsearch_index { |p| p >= 0_i64 }
+                        if lo
+                          hi = del.bsearch_index { |p| p >= rows } || del.size
+                          rows = Math.max(0_i64, rows - (hi - lo).to_i64)
+                        end
                       end
                       if rows > 0_i64
                         batch = ScanPlan.build_null_batch(out_schema, rows.to_i32, pool)
@@ -975,6 +1069,7 @@ module Arrow
       @snapshot_files_mutex = Sync::RWLock.new
       @snapshot_data_cache = Hash({Int64, String}, Array(DataFile)).new
       @snapshot_delete_cache = Hash({Int64, String}, Array(DataFile)).new
+      @manifest_list_cache = Hash({Int64, String}, Array(ManifestFile)).new
       @parquet_meta_cache = ParquetMetaCache.new
 
       def self.create(
@@ -1159,7 +1254,9 @@ module Arrow
 
         stats = StatsCollector.collect(batches, cur_schema)
 
-        parquet_io = IO::Memory.new(65_536)
+        est_rows = batches.sum(&.row_count)
+        init_cap = Math.min(4_194_304, Math.max(65_536, est_rows * Math.max(1, write_schema.size) * 4))
+        parquet_io = IO::Memory.new(init_cap)
         Arrow::Parquet::Writer.write_batches(batches, write_schema, parquet_io, pool, options)
         parquet_bytes = parquet_io.to_slice
 
@@ -1210,6 +1307,7 @@ module Arrow
           sequence_number: new_seq,
         )
         @store.put(resolve_path(manifest_list_rel_path), mlist_avro)
+        @snapshot_files_mutex.write { @manifest_list_cache[{snap_id, manifest_list_rel_path}] = manifests }
 
         prev_total_records = parent_snap.try(&.summary["total-records"]?.try(&.to_i64?)) || 0_i64
         prev_total_files = parent_snap.try(&.summary["total-data-files"]?.try(&.to_i64?)) || 0_i64
@@ -1400,6 +1498,7 @@ module Arrow
           sequence_number: new_seq,
         )
         @store.put(resolve_path(manifest_list_rel_path), mlist_avro)
+        @snapshot_files_mutex.write { @manifest_list_cache[{snap_id, manifest_list_rel_path}] = manifests }
 
         prev_total_deletes = parent_snap.try(&.summary["total-delete-files"]?.try(&.to_i64?)) || 0_i64
         summary = {
@@ -1758,8 +1857,14 @@ module Arrow
 
       private def parent_manifests(parent_snap : IcebergSnapshot?) : Array(ManifestFile)
         return [] of ManifestFile unless parent_snap
+        key = {parent_snap.snapshot_id, parent_snap.manifest_list}
+        if cached = @snapshot_files_mutex.read { @manifest_list_cache[key]? }
+          return cached.dup
+        end
         raw = @store.get(resolve_path(parent_snap.manifest_list))
-        ManifestList.parse(raw).manifests.dup
+        parsed = ManifestList.parse(raw).manifests
+        @snapshot_files_mutex.write { @manifest_list_cache[key] = parsed }
+        parsed.dup
       end
 
       private def load_files_for_snapshot(snap : IcebergSnapshot) : {Array(DataFile), Array(DataFile)}
@@ -1777,11 +1882,12 @@ module Arrow
         mlist = ManifestList.parse(raw_list)
         snap_schema = @metadata.schema_by_id(snap.schema_id) || @metadata.current_schema
 
-        active_data = {} of String => DataFile
-        active_deletes = {} of String => DataFile
+        active_data = Hash(String, DataFile).new(initial_capacity: mlist.manifests.size)
+        active_deletes = Hash(String, DataFile).new
+        read_buf = Bytes.empty
 
         mlist.manifests.each do |mf|
-          raw_manifest = @store.get(resolve_path(mf.manifest_path))
+          raw_manifest, read_buf = read_small_file_into(resolve_path(mf.manifest_path), read_buf)
           entries = ManifestFile.parse_entries(raw_manifest, snap_schema)
           entries.each do |entry|
             target = (mf.deletes? || !entry.data_file.data?) ? active_deletes : active_data
@@ -1801,6 +1907,46 @@ module Arrow
           @snapshot_delete_cache[cache_key] = delete_files
         end
         {data_files, delete_files}
+      end
+
+      private def read_small_file_into(full_path : String, buf : Bytes) : {Bytes, Bytes}
+        {% if flag?(:unix) %}
+          if (ls = @store).is_a?(::ObjectStore::LocalObjectStore) && !ls.io_pool_active?
+            fs_path = ls.resolve(full_path)
+            fd = LibC.open(fs_path, LibC::O_RDONLY)
+            if fd < 0
+              if Errno.value == Errno::ENOENT
+                raise ::ObjectStore::NotFoundError.new("Object not found in LocalObjectStore: #{full_path.inspect}")
+              end
+              raise File::Error.from_errno("Error opening file", file: fs_path)
+            end
+            begin
+              if LibC.fstat(fd, out st) != 0
+                raise File::Error.from_errno("Error stating file", file: fs_path)
+              end
+              sz = st.st_size.to_i32
+              return {Bytes.empty, buf} if sz <= 0
+              if buf.size < sz
+                buf = Bytes.new(Math.max(sz, Math.max(8192, buf.size * 2)))
+              end
+              ptr = buf.to_unsafe
+              total = 0
+              while total < sz
+                n = LibC.read(fd, (ptr + total).as(Void*), (sz - total).to_u64)
+                if n < 0
+                  next if Errno.value == Errno::EINTR
+                  raise File::Error.from_errno("Error reading file", file: fs_path)
+                end
+                break if n == 0
+                total += n.to_i32
+              end
+              return {buf[0, total], buf}
+            ensure
+              LibC.close(fd)
+            end
+          end
+        {% end %}
+        {@store.get(full_path), buf}
       end
 
       private def commit_snapshot(snap : IcebergSnapshot) : Nil

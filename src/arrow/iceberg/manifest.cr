@@ -1,4 +1,5 @@
 require "json"
+require "sync"
 require "arrow-avro"
 require "./schema"
 
@@ -25,24 +26,24 @@ module Arrow
           Bytes[b]
         when "int", "integer", "date"
           v = value_str.to_i32? || return nil
-          io = IO::Memory.new(4)
-          io.write_bytes(v, IO::ByteFormat::LittleEndian)
-          io.to_slice.dup
+          buf = Bytes.new(4)
+          IO::ByteFormat::LittleEndian.encode(v, buf)
+          buf
         when "long", "timestamp", "timestamptz"
           v = value_str.to_i64? || return nil
-          io = IO::Memory.new(8)
-          io.write_bytes(v, IO::ByteFormat::LittleEndian)
-          io.to_slice.dup
+          buf = Bytes.new(8)
+          IO::ByteFormat::LittleEndian.encode(v, buf)
+          buf
         when "float"
           v = value_str.to_f32? || return nil
-          io = IO::Memory.new(4)
-          io.write_bytes(v, IO::ByteFormat::LittleEndian)
-          io.to_slice.dup
+          buf = Bytes.new(4)
+          IO::ByteFormat::LittleEndian.encode(v, buf)
+          buf
         when "double"
           v = value_str.to_f64? || return nil
-          io = IO::Memory.new(8)
-          io.write_bytes(v, IO::ByteFormat::LittleEndian)
-          io.to_slice.dup
+          buf = Bytes.new(8)
+          IO::ByteFormat::LittleEndian.encode(v, buf)
+          buf
         when "string", "binary"
           value_str.to_slice.dup
         else
@@ -57,16 +58,16 @@ module Arrow
           bytes[0] != 0_u8 ? "true" : "false"
         when "int", "integer", "date"
           return nil if bytes.size < 4
-          IO::Memory.new(bytes).read_bytes(Int32, IO::ByteFormat::LittleEndian).to_s
+          IO::ByteFormat::LittleEndian.decode(Int32, bytes).to_s
         when "long", "timestamp", "timestamptz"
           return nil if bytes.size < 8
-          IO::Memory.new(bytes).read_bytes(Int64, IO::ByteFormat::LittleEndian).to_s
+          IO::ByteFormat::LittleEndian.decode(Int64, bytes).to_s
         when "float"
           return nil if bytes.size < 4
-          IO::Memory.new(bytes).read_bytes(Float32, IO::ByteFormat::LittleEndian).to_s
+          IO::ByteFormat::LittleEndian.decode(Float32, bytes).to_s
         when "double"
           return nil if bytes.size < 8
-          IO::Memory.new(bytes).read_bytes(Float64, IO::ByteFormat::LittleEndian).to_s
+          IO::ByteFormat::LittleEndian.decode(Float64, bytes).to_s
         when "string", "binary"
           String.new(bytes)
         else
@@ -264,6 +265,11 @@ module Arrow
       CONTENT_DATA    = 0
       CONTENT_DELETES = 1
 
+      @@avro_schema_lock = Sync::RWLock.new
+      @@avro_schema_cache = Hash(String, Arrow::Avro::Schema).new
+      @@ocf_parsed_schema_lock = Sync::RWLock.new
+      @@ocf_parsed_schema_cache = Hash(String, Arrow::Avro::Schema).new
+
       getter manifest_path : String
       getter manifest_length : Int64
       getter partition_spec_id : Int32
@@ -345,7 +351,8 @@ module Arrow
         {mf, body}
       end
 
-      # Builds an Apache Iceberg v2 spec-compliant Avro OCF manifest file via `Arrow::Avro::OcfWriter`.
+      # Builds an Apache Iceberg v2 spec-compliant Avro OCF manifest file via `Arrow::Avro::OcfWriter`
+      # using direct binary Avro encoding (zero intermediate DOM `Hash` allocations).
       def self.build_avro(
         manifest_path : String,
         iceberg_schema : IcebergSchema,
@@ -363,15 +370,14 @@ module Arrow
           {pf, partition_field_avro_type(pf, iceberg_schema)}
         end
 
-        avro_schema_json = build_manifest_entry_avro_schema(part_avro_types)
-        avro_schema = Arrow::Avro::Schema.parse(avro_schema_json)
+        avro_schema = cached_manifest_avro_schema(part_avro_types)
         part_spec_json = JSON.build do |json|
           json.array do
             partition_spec.fields.each(&.to_json(json))
           end
         end
 
-        extra_meta = Hash(String, String | Bytes).new
+        extra_meta = Hash(String, String | Bytes).new(initial_capacity: 6)
         extra_meta["schema"] = iceberg_schema.to_json_string
         extra_meta["schema-id"] = iceberg_schema.schema_id.to_s
         extra_meta["partition-spec"] = part_spec_json
@@ -381,11 +387,15 @@ module Arrow
 
         io = IO::Memory.new(4096)
         Arrow::Avro::OcfWriter.open(io, avro_schema, codec: codec, metadata: extra_meta) do |writer|
-          entries.each do |entry|
-            writer.append(encode_manifest_entry_record(entry, iceberg_schema, part_avro_types))
+          unless entries.empty?
+            block_io = IO::Memory.new(Math.max(512, entries.size * 256))
+            entries.each do |entry|
+              write_manifest_entry_binary(block_io, entry, iceberg_schema, part_avro_types)
+            end
+            writer.write_raw_block(entries.size.to_i64, block_io.to_slice)
           end
         end
-        avro_bytes = io.to_slice.dup
+        avro_bytes = io.to_slice
 
         mf = new(
           manifest_path: manifest_path,
@@ -415,96 +425,142 @@ module Arrow
         end
       end
 
+      # Direct binary Avro OCF manifest reader eliminating intermediate `Hash(String, Value)` DOM
+      # allocations and caching parsed `avro.schema` JSON across manifest files while remaining
+      # 100% schema-driven and compatible with any external Iceberg v2 writer.
       def self.parse_entries_avro(raw : Bytes, fallback_schema : IcebergSchema? = nil) : Array(ManifestEntry)
+        if fast = try_parse_entries_avro_null_codec(raw, fallback_schema)
+          return fast
+        end
+
         reader = Arrow::Avro::OcfReader.new(IO::Memory.new(raw, writable: false))
-        schema : IcebergSchema? = if s_json = reader.metadata_string("schema")
+        schema : IcebergSchema? = if fallback_schema &&
+                                     (sid_str = reader.metadata_string("schema-id")) &&
+                                     sid_str.to_i? == fallback_schema.schema_id
+          fallback_schema
+        elsif s_json = reader.metadata_string("schema")
           IcebergSchema.from_json_any(JSON.parse(s_json))
         else
           fallback_schema
         end
 
-        entries = [] of ManifestEntry
-        reader.each do |val|
-          rec = val.as(Hash(String, Arrow::Avro::Value))
-          status_int = rec["status"].as(Int32)
-          status = ManifestEntryStatus.from_value(status_int)
-          snap_id = rec["snapshot_id"]?.as?(Int64) || 0_i64
-          seq_num = rec["sequence_number"]?.as?(Int64) || 0_i64
-          df_rec = rec["data_file"].as(Hash(String, Arrow::Avro::Value))
+        entry_fields = reader.schema.fields
+        entries = Array(ManifestEntry).new
 
-          content = df_rec["content"]?.as?(Int32) || DataFile::CONTENT_DATA
-          file_path = df_rec["file_path"].as(String)
-          file_format = df_rec["file_format"]?.as?(String) || "PARQUET"
-          record_count = df_rec["record_count"].as(Int64)
-          file_size = df_rec["file_size_in_bytes"].as(Int64)
-
-          partition = {} of String => String
-          if part_rec = df_rec["partition"]?.as?(Hash(String, Arrow::Avro::Value))
-            part_rec.each do |k, v|
-              next if v.nil?
-              partition[k] = v.is_a?(Bytes) ? String.new(v) : v.to_s
-            end
+        reader.each_block_scratch do |obj_count, payload|
+          bio = IO::Memory.new(payload, writable: false)
+          obj_count.times do
+            entries << read_manifest_entry_binary(bio, entry_fields, schema)
           end
-
-          null_counts = {} of Int32 => Int64
-          if nc_arr = df_rec["null_value_counts"]?.as?(Array(Arrow::Avro::Value))
-            nc_arr.each do |item|
-              kv = item.as(Hash(String, Arrow::Avro::Value))
-              null_counts[kv["key"].as(Int32)] = kv["value"].as(Int64)
-            end
-          end
-
-          lower = {} of Int32 => String
-          if lb_arr = df_rec["lower_bounds"]?.as?(Array(Arrow::Avro::Value))
-            lb_arr.each do |item|
-              kv = item.as(Hash(String, Arrow::Avro::Value))
-              fid = kv["key"].as(Int32)
-              raw_val = kv["value"].as(Bytes)
-              if s = schema
-                if f = s.field_by_id(fid)
-                  if dec = BoundsCodec.decode_bound(raw_val, f.type)
-                    lower[fid] = dec
-                  end
-                end
-              end
-            end
-          end
-
-          upper = {} of Int32 => String
-          if ub_arr = df_rec["upper_bounds"]?.as?(Array(Arrow::Avro::Value))
-            ub_arr.each do |item|
-              kv = item.as(Hash(String, Arrow::Avro::Value))
-              fid = kv["key"].as(Int32)
-              raw_val = kv["value"].as(Bytes)
-              if s = schema
-                if f = s.field_by_id(fid)
-                  if dec = BoundsCodec.decode_bound(raw_val, f.type)
-                    upper[fid] = dec
-                  end
-                end
-              end
-            end
-          end
-
-          eq_ids = [] of Int32
-          if eq_arr = df_rec["equality_ids"]?.as?(Array(Arrow::Avro::Value))
-            eq_arr.each { |e| eq_ids << e.as(Int32) }
-          end
-
-          df = DataFile.new(
-            file_path: file_path,
-            record_count: record_count,
-            file_size_in_bytes: file_size,
-            file_format: file_format,
-            partition: partition,
-            lower_bounds: lower,
-            upper_bounds: upper,
-            null_value_counts: null_counts,
-            content: content,
-            equality_ids: eq_ids,
-          )
-          entries << ManifestEntry.new(status: status, snapshot_id: snap_id, data_file: df, sequence_number: seq_num)
         end
+        entries
+      end
+
+      protected def self.cached_parse_ocf_schema(schema_bytes : Bytes) : Arrow::Avro::Schema
+        # Fast lookup by raw bytes -> String key (bounded cache of 64 distinct manifest schemas)
+        key = String.new(schema_bytes)
+        if cached = @@ocf_parsed_schema_lock.read { @@ocf_parsed_schema_cache[key]? }
+          return cached
+        end
+        parsed = Arrow::Avro::Schema.parse(key)
+        @@ocf_parsed_schema_lock.write do
+          @@ocf_parsed_schema_cache.clear if @@ocf_parsed_schema_cache.size >= 64
+          @@ocf_parsed_schema_cache[key] = parsed
+        end
+        parsed
+      end
+
+      # Zero-OcfReader fast path for uncompressed ("null" codec) Avro OCF manifests.
+      # Avoids re-parsing `avro.schema` JSON on every manifest file by caching parsed
+      # `Arrow::Avro::Schema` and decoding blocks directly from `raw`. Returns `nil`
+      # for compressed codecs (`deflate`/`snappy`) so `OcfReader` handles decompression.
+      private def self.try_parse_entries_avro_null_codec(
+        raw : Bytes,
+        fallback_schema : IcebergSchema?,
+      ) : Array(ManifestEntry)?
+        return nil unless BoundsCodec.ocf?(raw)
+        io = IO::Memory.new(raw, writable: false)
+        io.pos = 4
+        dec = Arrow::Avro::BinaryDecoder
+
+        avro_schema_bytes : Bytes? = nil
+        codec_bytes : Bytes? = nil
+        schema_id_bytes : Bytes? = nil
+        iceberg_schema_bytes : Bytes? = nil
+
+        loop do
+          count = dec.read_zigzag_long(io)
+          break if count == 0_i64
+          if count < 0_i64
+            count = -count
+            _byte_size = dec.read_zigzag_long(io)
+          end
+          count.times do
+            klen = dec.read_zigzag_long(io).to_i32
+            kpos = io.pos
+            kslice = raw[kpos, klen]
+            io.pos = kpos + klen
+
+            vlen = dec.read_zigzag_long(io).to_i32
+            vpos = io.pos
+            vslice = raw[vpos, vlen]
+            io.pos = vpos + vlen
+
+            if klen == 11 && kslice == "avro.schema".to_slice
+              avro_schema_bytes = vslice
+            elsif klen == 10 && kslice == "avro.codec".to_slice
+              codec_bytes = vslice
+            elsif klen == 9 && kslice == "schema-id".to_slice
+              schema_id_bytes = vslice
+            elsif klen == 6 && kslice == "schema".to_slice
+              iceberg_schema_bytes = vslice
+            end
+          end
+        end
+
+        # Fall back to OcfReader for compressed codecs
+        if cb = codec_bytes
+          unless cb.empty? || cb == "null".to_slice
+            return nil
+          end
+        end
+
+        asb = avro_schema_bytes || return nil
+        return nil if io.pos + Arrow::Avro::SYNC_SIZE > raw.size
+        sync_pos = io.pos
+        io.pos = sync_pos + Arrow::Avro::SYNC_SIZE
+
+        avro_schema = cached_parse_ocf_schema(asb)
+        schema : IcebergSchema? = if fallback_schema && schema_id_bytes &&
+                                     String.new(schema_id_bytes).to_i? == fallback_schema.schema_id
+          fallback_schema
+        elsif isb = iceberg_schema_bytes
+          IcebergSchema.from_json_any(JSON.parse(String.new(isb)))
+        else
+          fallback_schema
+        end
+
+        entry_fields = avro_schema.fields
+        entries = Array(ManifestEntry).new
+
+        while io.pos < raw.size
+          obj_count = dec.read_zigzag_long(io)
+          byte_count = dec.read_zigzag_long(io).to_i32
+          block_end = io.pos + byte_count
+          return nil if block_end + Arrow::Avro::SYNC_SIZE > raw.size
+
+          obj_count.times do
+            entries << read_manifest_entry_binary(io, entry_fields, schema)
+          end
+
+          io.pos = block_end
+          # Verify sync marker
+          unless raw[io.pos, Arrow::Avro::SYNC_SIZE] == raw[sync_pos, Arrow::Avro::SYNC_SIZE]
+            raise Arrow::Avro::CodecError.new("Avro OCF sync marker mismatch")
+          end
+          io.pos += Arrow::Avro::SYNC_SIZE
+        end
+
         entries
       end
 
@@ -550,6 +606,429 @@ module Arrow
         )
       rescue ex : KeyError | TypeCastError
         raise Arrow::Error.new("Invalid Iceberg ManifestFile JSON: #{ex.message}")
+      end
+
+      private def self.cached_manifest_avro_schema(part_avro_types : Array({PartitionField, String})) : Arrow::Avro::Schema
+        key = String.build do |io|
+          part_avro_types.each do |(pf, atype)|
+            io << pf.field_id << ':' << pf.name << ':' << atype << ';'
+          end
+        end
+        if cached = @@avro_schema_lock.read { @@avro_schema_cache[key]? }
+          return cached
+        end
+        parsed = Arrow::Avro::Schema.parse(build_manifest_entry_avro_schema(part_avro_types))
+        @@avro_schema_lock.write { @@avro_schema_cache[key] = parsed }
+        parsed
+      end
+
+      private def self.write_manifest_entry_binary(
+        io : IO,
+        entry : ManifestEntry,
+        schema : IcebergSchema,
+        part_avro_types : Array({PartitionField, String}),
+      ) : Nil
+        enc = Arrow::Avro::BinaryEncoder
+        df = entry.data_file
+
+        # 0: status (int)
+        enc.write_zigzag_int(io, entry.status.value)
+        # 1: snapshot_id (["null", "long"]) -> branch 1
+        enc.write_zigzag_long(io, 1_i64)
+        enc.write_zigzag_long(io, entry.snapshot_id)
+        # 3: sequence_number (["null", "long"]) -> branch 1
+        enc.write_zigzag_long(io, 1_i64)
+        enc.write_zigzag_long(io, entry.sequence_number)
+        # 4: file_sequence_number (["null", "long"]) -> branch 1
+        enc.write_zigzag_long(io, 1_i64)
+        enc.write_zigzag_long(io, entry.sequence_number)
+
+        # 2: data_file (record r2)
+        enc.write_zigzag_int(io, df.content)
+        enc.write_string(io, df.file_path)
+        enc.write_string(io, df.file_format)
+
+        # 102: partition (record r102)
+        part_avro_types.each do |(pf, atype)|
+          raw_v = df.partition[pf.name]?
+          if raw_v.nil?
+            enc.write_zigzag_long(io, 0_i64)
+          else
+            enc.write_zigzag_long(io, 1_i64)
+            case atype
+            when "boolean" then enc.write_boolean(io, raw_v.downcase == "true")
+            when "int"     then enc.write_zigzag_int(io, raw_v.to_i32)
+            when "long"    then enc.write_zigzag_long(io, raw_v.to_i64)
+            when "float"   then enc.write_float(io, raw_v.to_f32)
+            when "double"  then enc.write_double(io, raw_v.to_f64)
+            when "bytes"   then enc.write_bytes(io, raw_v.to_slice)
+            else                enc.write_string(io, raw_v)
+            end
+          end
+        end
+
+        # 103: record_count (long), 104: file_size_in_bytes (long)
+        enc.write_zigzag_long(io, df.record_count)
+        enc.write_zigzag_long(io, df.file_size_in_bytes)
+
+        # 108: column_sizes (null), 109: value_counts (null)
+        enc.write_zigzag_long(io, 0_i64)
+        enc.write_zigzag_long(io, 0_i64)
+
+        # 110: null_value_counts (["null", array<{key: int, value: long}>])
+        if df.null_value_counts.empty?
+          enc.write_zigzag_long(io, 0_i64)
+        else
+          enc.write_zigzag_long(io, 1_i64)
+          enc.write_zigzag_long(io, df.null_value_counts.size.to_i64)
+          df.null_value_counts.each do |k, v|
+            enc.write_zigzag_int(io, k)
+            enc.write_zigzag_long(io, v)
+          end
+          enc.write_zigzag_long(io, 0_i64)
+        end
+
+        # 137: nan_value_counts (null)
+        enc.write_zigzag_long(io, 0_i64)
+
+        # 125: lower_bounds (["null", array<{key: int, value: bytes}>])
+        write_bounds_map_binary(io, df.lower_bounds, schema)
+        # 128: upper_bounds (["null", array<{key: int, value: bytes}>])
+        write_bounds_map_binary(io, df.upper_bounds, schema)
+
+        # 131: key_metadata (null), 132: split_offsets (null)
+        enc.write_zigzag_long(io, 0_i64)
+        enc.write_zigzag_long(io, 0_i64)
+
+        # 135: equality_ids (["null", array<int>])
+        if df.equality_ids.empty?
+          enc.write_zigzag_long(io, 0_i64)
+        else
+          enc.write_zigzag_long(io, 1_i64)
+          enc.write_zigzag_long(io, df.equality_ids.size.to_i64)
+          df.equality_ids.each { |id| enc.write_zigzag_int(io, id) }
+          enc.write_zigzag_long(io, 0_i64)
+        end
+
+        # 140: sort_order_id (null)
+        enc.write_zigzag_long(io, 0_i64)
+      end
+
+      private def self.write_bounds_map_binary(
+        io : IO,
+        bounds : Hash(Int32, String),
+        schema : IcebergSchema,
+      ) : Nil
+        enc = Arrow::Avro::BinaryEncoder
+        if bounds.empty?
+          enc.write_zigzag_long(io, 0_i64)
+          return
+        end
+
+        # Count encodable entries first to avoid allocating intermediate array of hashes
+        encoded = Array({Int32, Bytes}).new(bounds.size)
+        bounds.each do |fid, val_s|
+          if f = schema.field_by_id(fid)
+            if b = BoundsCodec.encode_bound(val_s, f.type)
+              encoded << {fid, b}
+            end
+          end
+        end
+
+        if encoded.empty?
+          enc.write_zigzag_long(io, 0_i64)
+          return
+        end
+
+        enc.write_zigzag_long(io, 1_i64)
+        enc.write_zigzag_long(io, encoded.size.to_i64)
+        encoded.each do |(fid, b)|
+          enc.write_zigzag_int(io, fid)
+          enc.write_bytes(io, b)
+        end
+        enc.write_zigzag_long(io, 0_i64)
+      end
+
+      private def self.read_manifest_entry_binary(
+        io : IO,
+        fields : Array(Arrow::Avro::Field),
+        schema : IcebergSchema?,
+      ) : ManifestEntry
+        dec = Arrow::Avro::BinaryDecoder
+        status_int = 0
+        snap_id = 0_i64
+        seq_num = 0_i64
+        data_file : DataFile? = nil
+
+        fields.each do |f|
+          case f.name
+          when "status"
+            status_int = read_int_field(io, f.schema) || 0
+          when "snapshot_id"
+            snap_id = read_long_field(io, f.schema) || 0_i64
+          when "sequence_number"
+            seq_num = read_long_field(io, f.schema) || 0_i64
+          when "data_file"
+            df_schema = unwrap_non_null_schema(io, f.schema)
+            if df_schema
+              data_file = read_data_file_binary(io, df_schema.fields, schema)
+            end
+          else
+            dec.skip(io, f.schema)
+          end
+        end
+
+        df = data_file || raise Arrow::Error.new("Iceberg Avro manifest_entry missing 'data_file'")
+        ManifestEntry.new(
+          status: ManifestEntryStatus.from_value(status_int),
+          snapshot_id: snap_id,
+          data_file: df,
+          sequence_number: seq_num,
+        )
+      end
+
+      private def self.read_data_file_binary(
+        io : IO,
+        fields : Array(Arrow::Avro::Field),
+        schema : IcebergSchema?,
+      ) : DataFile
+        dec = Arrow::Avro::BinaryDecoder
+        content = DataFile::CONTENT_DATA
+        file_path = ""
+        file_format = "PARQUET"
+        record_count = 0_i64
+        file_size = 0_i64
+        partition = Hash(String, String).new
+        null_counts = Hash(Int32, Int64).new
+        lower = Hash(Int32, String).new
+        upper = Hash(Int32, String).new
+        eq_ids = Array(Int32).new
+
+        fields.each do |f|
+          case f.name
+          when "content"
+            content = read_int_field(io, f.schema) || DataFile::CONTENT_DATA
+          when "file_path"
+            file_path = read_string_field(io, f.schema) || ""
+          when "file_format"
+            file_format = read_string_field(io, f.schema) || "PARQUET"
+          when "record_count"
+            record_count = read_long_field(io, f.schema) || 0_i64
+          when "file_size_in_bytes"
+            file_size = read_long_field(io, f.schema) || 0_i64
+          when "partition"
+            if ps = unwrap_non_null_schema(io, f.schema)
+              ps.fields.each do |pf|
+                if pv = read_partition_value_string(io, pf.schema)
+                  partition[pf.name] = pv
+                end
+              end
+            end
+          when "null_value_counts"
+            if arr_schema = unwrap_non_null_schema(io, f.schema)
+              read_int_long_kv_array(io, arr_schema, null_counts)
+            end
+          when "lower_bounds"
+            if arr_schema = unwrap_non_null_schema(io, f.schema)
+              read_bounds_kv_array(io, arr_schema, schema, lower)
+            end
+          when "upper_bounds"
+            if arr_schema = unwrap_non_null_schema(io, f.schema)
+              read_bounds_kv_array(io, arr_schema, schema, upper)
+            end
+          when "equality_ids"
+            if arr_schema = unwrap_non_null_schema(io, f.schema)
+              read_int_array(io, arr_schema, eq_ids)
+            end
+          else
+            dec.skip(io, f.schema)
+          end
+        end
+
+        DataFile.new(
+          file_path: file_path,
+          record_count: record_count,
+          file_size_in_bytes: file_size,
+          file_format: file_format,
+          partition: partition,
+          lower_bounds: lower,
+          upper_bounds: upper,
+          null_value_counts: null_counts,
+          content: content,
+          equality_ids: eq_ids,
+        )
+      end
+
+      @[AlwaysInline]
+      private def self.unwrap_non_null_schema(io : IO, s : Arrow::Avro::Schema) : Arrow::Avro::Schema?
+        if s.kind.union?
+          branch_idx = Arrow::Avro::BinaryDecoder.read_zigzag_long(io).to_i32
+          branch = s.branches[branch_idx]
+          branch.kind.null? ? nil : branch
+        else
+          s.kind.null? ? nil : s
+        end
+      end
+
+      @[AlwaysInline]
+      private def self.read_int_field(io : IO, s : Arrow::Avro::Schema) : Int32?
+        eff = unwrap_non_null_schema(io, s)
+        return nil unless eff
+        Arrow::Avro::BinaryDecoder.read_zigzag_int(io)
+      end
+
+      @[AlwaysInline]
+      private def self.read_long_field(io : IO, s : Arrow::Avro::Schema) : Int64?
+        eff = unwrap_non_null_schema(io, s)
+        return nil unless eff
+        case eff.kind
+        when .int? then Arrow::Avro::BinaryDecoder.read_zigzag_int(io).to_i64
+        else            Arrow::Avro::BinaryDecoder.read_zigzag_long(io)
+        end
+      end
+
+      @[AlwaysInline]
+      private def self.read_string_field(io : IO, s : Arrow::Avro::Schema) : String?
+        eff = unwrap_non_null_schema(io, s)
+        return nil unless eff
+        Arrow::Avro::BinaryDecoder.read_string(io)
+      end
+
+      private def self.read_partition_value_string(io : IO, s : Arrow::Avro::Schema) : String?
+        eff = unwrap_non_null_schema(io, s)
+        return nil unless eff
+        dec = Arrow::Avro::BinaryDecoder
+        case eff.kind
+        when .string?  then dec.read_string(io)
+        when .int?     then dec.read_zigzag_int(io).to_s
+        when .long?    then dec.read_zigzag_long(io).to_s
+        when .boolean? then dec.read_boolean(io).to_s
+        when .float?   then dec.read_float(io).to_s
+        when .double?  then dec.read_double(io).to_s
+        when .bytes?   then String.new(dec.read_bytes(io))
+        when .fixed?   then String.new(dec.read_fixed(io, eff.fixed_size))
+        else
+          val = dec.read(io, eff)
+          val.nil? ? nil : (val.is_a?(Bytes) ? String.new(val) : val.to_s)
+        end
+      end
+
+      private def self.read_int_long_kv_array(
+        io : IO,
+        arr_schema : Arrow::Avro::Schema,
+        out_map : Hash(Int32, Int64),
+      ) : Nil
+        dec = Arrow::Avro::BinaryDecoder
+        item_fields = arr_schema.items.not_nil!.fields
+        fast_kv = item_fields.size == 2 && item_fields[0].name == "key" && item_fields[1].name == "value" &&
+                  item_fields[0].schema.kind.int? && item_fields[1].schema.kind.long?
+
+        loop do
+          count = dec.read_zigzag_long(io)
+          break if count == 0_i64
+          if count < 0_i64
+            count = -count
+            _byte_size = dec.read_zigzag_long(io)
+          end
+          if fast_kv
+            count.times do
+              k = dec.read_zigzag_int(io)
+              v = dec.read_zigzag_long(io)
+              out_map[k] = v
+            end
+          else
+            count.times do
+              k = 0
+              v = 0_i64
+              item_fields.each do |f|
+                if f.name == "key"
+                  k = read_int_field(io, f.schema) || 0
+                elsif f.name == "value"
+                  v = read_long_field(io, f.schema) || 0_i64
+                else
+                  dec.skip(io, f.schema)
+                end
+              end
+              out_map[k] = v
+            end
+          end
+        end
+      end
+
+      private def self.read_bounds_kv_array(
+        io : IO,
+        arr_schema : Arrow::Avro::Schema,
+        schema : IcebergSchema?,
+        out_map : Hash(Int32, String),
+      ) : Nil
+        dec = Arrow::Avro::BinaryDecoder
+        item_fields = arr_schema.items.not_nil!.fields
+        fast_kv = item_fields.size == 2 && item_fields[0].name == "key" && item_fields[1].name == "value" &&
+                  item_fields[0].schema.kind.int? && item_fields[1].schema.kind.bytes?
+
+        loop do
+          count = dec.read_zigzag_long(io)
+          break if count == 0_i64
+          if count < 0_i64
+            count = -count
+            _byte_size = dec.read_zigzag_long(io)
+          end
+          if fast_kv
+            count.times do
+              fid = dec.read_zigzag_int(io)
+              raw_val = dec.read_bytes(io)
+              if s = schema
+                if f = s.field_by_id(fid)
+                  if decoded = BoundsCodec.decode_bound(raw_val, f.type)
+                    out_map[fid] = decoded
+                  end
+                end
+              end
+            end
+          else
+            count.times do
+              fid = 0
+              raw_val = Bytes.empty
+              item_fields.each do |f|
+                if f.name == "key"
+                  fid = read_int_field(io, f.schema) || 0
+                elsif f.name == "value"
+                  if eff = unwrap_non_null_schema(io, f.schema)
+                    raw_val = dec.read_bytes(io)
+                  end
+                else
+                  dec.skip(io, f.schema)
+                end
+              end
+              if s = schema
+                if f = s.field_by_id(fid)
+                  if decoded = BoundsCodec.decode_bound(raw_val, f.type)
+                    out_map[fid] = decoded
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+
+      private def self.read_int_array(
+        io : IO,
+        arr_schema : Arrow::Avro::Schema,
+        out_arr : Array(Int32),
+      ) : Nil
+        dec = Arrow::Avro::BinaryDecoder
+        loop do
+          count = dec.read_zigzag_long(io)
+          break if count == 0_i64
+          if count < 0_i64
+            count = -count
+            _byte_size = dec.read_zigzag_long(io)
+          end
+          count.times do
+            out_arr << dec.read_zigzag_int(io)
+          end
+        end
       end
 
       private def self.summarize_entries(
@@ -751,103 +1230,6 @@ module Arrow
           json.field "field-id", field_id
         end
       end
-
-      private def self.encode_manifest_entry_record(
-        entry : ManifestEntry,
-        schema : IcebergSchema,
-        part_avro_types : Array({PartitionField, String}),
-      ) : Hash(String, Arrow::Avro::Value)
-        df = entry.data_file
-
-        part_rec = Hash(String, Arrow::Avro::Value).new(initial_capacity: part_avro_types.size)
-        part_avro_types.each do |(pf, atype)|
-          raw_v = df.partition[pf.name]?
-          if raw_v.nil?
-            part_rec[pf.name] = nil
-          else
-            part_rec[pf.name] = case atype
-                                when "boolean" then (raw_v.downcase == "true").as(Arrow::Avro::Value)
-                                when "int"     then raw_v.to_i32.as(Arrow::Avro::Value)
-                                when "long"    then raw_v.to_i64.as(Arrow::Avro::Value)
-                                when "float"   then raw_v.to_f32.as(Arrow::Avro::Value)
-                                when "double"  then raw_v.to_f64.as(Arrow::Avro::Value)
-                                when "bytes"   then raw_v.to_slice.as(Arrow::Avro::Value)
-                                else                raw_v.as(Arrow::Avro::Value)
-                                end
-          end
-        end
-
-        nc_val : Arrow::Avro::Value = if df.null_value_counts.empty?
-          nil
-        else
-          arr = Array(Arrow::Avro::Value).new(df.null_value_counts.size)
-          df.null_value_counts.each do |k, v|
-            kv = Hash(String, Arrow::Avro::Value).new(initial_capacity: 2)
-            kv["key"] = k
-            kv["value"] = v
-            arr << kv
-          end
-          arr
-        end
-
-        lb_arr = Array(Arrow::Avro::Value).new(df.lower_bounds.size)
-        df.lower_bounds.each do |fid, val_s|
-          if f = schema.field_by_id(fid)
-            if b = BoundsCodec.encode_bound(val_s, f.type)
-              kv = Hash(String, Arrow::Avro::Value).new(initial_capacity: 2)
-              kv["key"] = fid
-              kv["value"] = b
-              lb_arr << kv
-            end
-          end
-        end
-        lb_val : Arrow::Avro::Value = lb_arr.empty? ? nil : lb_arr
-
-        ub_arr = Array(Arrow::Avro::Value).new(df.upper_bounds.size)
-        df.upper_bounds.each do |fid, val_s|
-          if f = schema.field_by_id(fid)
-            if b = BoundsCodec.encode_bound(val_s, f.type)
-              kv = Hash(String, Arrow::Avro::Value).new(initial_capacity: 2)
-              kv["key"] = fid
-              kv["value"] = b
-              ub_arr << kv
-            end
-          end
-        end
-        ub_val : Arrow::Avro::Value = ub_arr.empty? ? nil : ub_arr
-
-        eq_val : Arrow::Avro::Value = if df.equality_ids.empty?
-          nil
-        else
-          df.equality_ids.map { |id| id.as(Arrow::Avro::Value) }
-        end
-
-        df_rec = Hash(String, Arrow::Avro::Value).new(initial_capacity: 16)
-        df_rec["content"] = df.content
-        df_rec["file_path"] = df.file_path
-        df_rec["file_format"] = df.file_format
-        df_rec["partition"] = part_rec
-        df_rec["record_count"] = df.record_count
-        df_rec["file_size_in_bytes"] = df.file_size_in_bytes
-        df_rec["column_sizes"] = nil
-        df_rec["value_counts"] = nil
-        df_rec["null_value_counts"] = nc_val
-        df_rec["nan_value_counts"] = nil
-        df_rec["lower_bounds"] = lb_val
-        df_rec["upper_bounds"] = ub_val
-        df_rec["key_metadata"] = nil
-        df_rec["split_offsets"] = nil
-        df_rec["equality_ids"] = eq_val
-        df_rec["sort_order_id"] = nil
-
-        rec = Hash(String, Arrow::Avro::Value).new(initial_capacity: 5)
-        rec["status"] = entry.status.value
-        rec["snapshot_id"] = entry.snapshot_id
-        rec["sequence_number"] = entry.sequence_number
-        rec["file_sequence_number"] = entry.sequence_number
-        rec["data_file"] = df_rec
-        rec
-      end
     end
 
     # Snapshot manifest list stored as Apache Iceberg v2 Avro OCF at
@@ -870,7 +1252,7 @@ module Arrow
         sequence_number : Int64 = 0_i64,
         codec : Arrow::Avro::OcfCodec = Arrow::Avro::OcfCodec::Null,
       ) : Bytes
-        extra_meta = Hash(String, String | Bytes).new
+        extra_meta = Hash(String, String | Bytes).new(initial_capacity: 4)
         extra_meta["snapshot-id"] = snapshot_id.to_s
         extra_meta["parent-snapshot-id"] = parent_snapshot_id ? parent_snapshot_id.to_s : "null"
         extra_meta["sequence-number"] = sequence_number.to_s
@@ -878,26 +1260,30 @@ module Arrow
 
         io = IO::Memory.new(2048)
         Arrow::Avro::OcfWriter.open(io, MANIFEST_LIST_SCHEMA, codec: codec, metadata: extra_meta) do |writer|
-          @manifests.each do |mf|
-            rec = Hash(String, Arrow::Avro::Value).new(initial_capacity: 14)
-            rec["manifest_path"] = mf.manifest_path
-            rec["manifest_length"] = mf.manifest_length
-            rec["partition_spec_id"] = mf.partition_spec_id
-            rec["content"] = mf.content
-            rec["sequence_number"] = mf.sequence_number
-            rec["min_sequence_number"] = mf.min_sequence_number
-            rec["added_snapshot_id"] = mf.added_snapshot_id
-            rec["added_files_count"] = mf.added_files_count
-            rec["existing_files_count"] = mf.existing_files_count
-            rec["deleted_files_count"] = mf.deleted_files_count
-            rec["added_rows_count"] = mf.added_rows_count
-            rec["existing_rows_count"] = mf.existing_rows_count
-            rec["deleted_rows_count"] = mf.deleted_rows_count
-            rec["partitions"] = nil
-            writer.append(rec)
+          unless @manifests.empty?
+            enc = Arrow::Avro::BinaryEncoder
+            block_io = IO::Memory.new(Math.max(256, @manifests.size * 128))
+            @manifests.each do |mf|
+              enc.write_string(block_io, mf.manifest_path)
+              enc.write_zigzag_long(block_io, mf.manifest_length)
+              enc.write_zigzag_int(block_io, mf.partition_spec_id)
+              enc.write_zigzag_int(block_io, mf.content)
+              enc.write_zigzag_long(block_io, mf.sequence_number)
+              enc.write_zigzag_long(block_io, mf.min_sequence_number)
+              enc.write_zigzag_long(block_io, mf.added_snapshot_id)
+              enc.write_zigzag_int(block_io, mf.added_files_count)
+              enc.write_zigzag_int(block_io, mf.existing_files_count)
+              enc.write_zigzag_int(block_io, mf.deleted_files_count)
+              enc.write_zigzag_long(block_io, mf.added_rows_count)
+              enc.write_zigzag_long(block_io, mf.existing_rows_count)
+              enc.write_zigzag_long(block_io, mf.deleted_rows_count)
+              # partitions: ["null", array<...>] -> null (branch 0)
+              enc.write_zigzag_long(block_io, 0_i64)
+            end
+            writer.write_raw_block(@manifests.size.to_i64, block_io.to_slice)
           end
         end
-        io.to_slice.dup
+        io.to_slice
       end
 
       def self.parse(raw : Bytes) : ManifestList
@@ -909,27 +1295,193 @@ module Arrow
       end
 
       def self.from_avro_ocf(raw : Bytes) : ManifestList
+        if fast = try_from_avro_ocf_null_codec(raw)
+          return fast
+        end
+
         reader = Arrow::Avro::OcfReader.new(IO::Memory.new(raw, writable: false))
-        manifests = [] of ManifestFile
-        reader.each do |val|
-          rec = val.as(Hash(String, Arrow::Avro::Value))
-          manifests << ManifestFile.new(
-            manifest_path: rec["manifest_path"].as(String),
-            manifest_length: rec["manifest_length"].as(Int64),
-            partition_spec_id: rec["partition_spec_id"]?.as?(Int32) || 0,
-            sequence_number: rec["sequence_number"]?.as?(Int64) || 0_i64,
-            min_sequence_number: rec["min_sequence_number"]?.as?(Int64),
-            added_snapshot_id: rec["added_snapshot_id"]?.as?(Int64) || 0_i64,
-            added_files_count: rec["added_files_count"]?.as?(Int32) || rec["added_data_files_count"]?.as?(Int32) || 0,
-            existing_files_count: rec["existing_files_count"]?.as?(Int32) || rec["existing_data_files_count"]?.as?(Int32) || 0,
-            deleted_files_count: rec["deleted_files_count"]?.as?(Int32) || rec["deleted_data_files_count"]?.as?(Int32) || 0,
-            added_rows_count: rec["added_rows_count"]?.as?(Int64) || 0_i64,
-            existing_rows_count: rec["existing_rows_count"]?.as?(Int64) || 0_i64,
-            deleted_rows_count: rec["deleted_rows_count"]?.as?(Int64) || 0_i64,
-            content: rec["content"]?.as?(Int32) || ManifestFile::CONTENT_DATA,
-          )
+        fields = reader.schema.fields
+        dec = Arrow::Avro::BinaryDecoder
+        manifests = Array(ManifestFile).new
+
+        reader.each_block_scratch do |obj_count, payload|
+          bio = IO::Memory.new(payload, writable: false)
+          obj_count.times do
+            manifests << read_manifest_file_binary(bio, fields, dec)
+          end
         end
         new(manifests)
+      end
+
+      private def self.try_from_avro_ocf_null_codec(raw : Bytes) : ManifestList?
+        return nil unless BoundsCodec.ocf?(raw)
+        io = IO::Memory.new(raw, writable: false)
+        io.pos = 4
+        dec = Arrow::Avro::BinaryDecoder
+
+        avro_schema_bytes : Bytes? = nil
+        codec_bytes : Bytes? = nil
+
+        loop do
+          count = dec.read_zigzag_long(io)
+          break if count == 0_i64
+          if count < 0_i64
+            count = -count
+            _byte_size = dec.read_zigzag_long(io)
+          end
+          count.times do
+            klen = dec.read_zigzag_long(io).to_i32
+            kpos = io.pos
+            kslice = raw[kpos, klen]
+            io.pos = kpos + klen
+
+            vlen = dec.read_zigzag_long(io).to_i32
+            vpos = io.pos
+            vslice = raw[vpos, vlen]
+            io.pos = vpos + vlen
+
+            if klen == 11 && kslice == "avro.schema".to_slice
+              avro_schema_bytes = vslice
+            elsif klen == 10 && kslice == "avro.codec".to_slice
+              codec_bytes = vslice
+            end
+          end
+        end
+
+        if cb = codec_bytes
+          return nil unless cb.empty? || cb == "null".to_slice
+        end
+        asb = avro_schema_bytes || return nil
+        return nil if io.pos + Arrow::Avro::SYNC_SIZE > raw.size
+        sync_pos = io.pos
+        io.pos = sync_pos + Arrow::Avro::SYNC_SIZE
+
+        avro_schema = ManifestFile.cached_parse_ocf_schema(asb)
+        fields = avro_schema.fields
+        manifests = Array(ManifestFile).new
+
+        while io.pos < raw.size
+          obj_count = dec.read_zigzag_long(io)
+          byte_count = dec.read_zigzag_long(io).to_i32
+          block_end = io.pos + byte_count
+          return nil if block_end + Arrow::Avro::SYNC_SIZE > raw.size
+
+          obj_count.times do
+            manifests << read_manifest_file_binary(io, fields, dec)
+          end
+
+          io.pos = block_end
+          unless raw[io.pos, Arrow::Avro::SYNC_SIZE] == raw[sync_pos, Arrow::Avro::SYNC_SIZE]
+            raise Arrow::Avro::CodecError.new("Avro OCF sync marker mismatch")
+          end
+          io.pos += Arrow::Avro::SYNC_SIZE
+        end
+
+        new(manifests)
+      end
+
+      private def self.read_manifest_file_binary(
+        bio : IO,
+        fields : Array(Arrow::Avro::Field),
+        dec,
+      ) : ManifestFile
+        m_path = ""
+        m_len = 0_i64
+        spec_id = 0
+        content = ManifestFile::CONTENT_DATA
+        seq_num = 0_i64
+        min_seq : Int64? = nil
+        added_snap = 0_i64
+        added_f = 0
+        existing_f = 0
+        deleted_f = 0
+        added_r = 0_i64
+        existing_r = 0_i64
+        deleted_r = 0_i64
+
+        fields.each do |f|
+          case f.name
+          when "manifest_path"
+            m_path = read_str_field(bio, f.schema) || ""
+          when "manifest_length"
+            m_len = read_i64_field(bio, f.schema) || 0_i64
+          when "partition_spec_id"
+            spec_id = read_i32_field(bio, f.schema) || 0
+          when "content"
+            content = read_i32_field(bio, f.schema) || ManifestFile::CONTENT_DATA
+          when "sequence_number"
+            seq_num = read_i64_field(bio, f.schema) || 0_i64
+          when "min_sequence_number"
+            min_seq = read_i64_field(bio, f.schema)
+          when "added_snapshot_id"
+            added_snap = read_i64_field(bio, f.schema) || 0_i64
+          when "added_files_count", "added_data_files_count"
+            added_f = read_i32_field(bio, f.schema) || 0
+          when "existing_files_count", "existing_data_files_count"
+            existing_f = read_i32_field(bio, f.schema) || 0
+          when "deleted_files_count", "deleted_data_files_count"
+            deleted_f = read_i32_field(bio, f.schema) || 0
+          when "added_rows_count"
+            added_r = read_i64_field(bio, f.schema) || 0_i64
+          when "existing_rows_count"
+            existing_r = read_i64_field(bio, f.schema) || 0_i64
+          when "deleted_rows_count"
+            deleted_r = read_i64_field(bio, f.schema) || 0_i64
+          else
+            dec.skip(bio, f.schema)
+          end
+        end
+
+        ManifestFile.new(
+          manifest_path: m_path,
+          manifest_length: m_len,
+          partition_spec_id: spec_id,
+          sequence_number: seq_num,
+          min_sequence_number: min_seq,
+          added_snapshot_id: added_snap,
+          added_files_count: added_f,
+          existing_files_count: existing_f,
+          deleted_files_count: deleted_f,
+          added_rows_count: added_r,
+          existing_rows_count: existing_r,
+          deleted_rows_count: deleted_r,
+          content: content,
+        )
+      end
+
+      @[AlwaysInline]
+      private def self.unwrap_schema(io : IO, s : Arrow::Avro::Schema) : Arrow::Avro::Schema?
+        if s.kind.union?
+          idx = Arrow::Avro::BinaryDecoder.read_zigzag_long(io).to_i32
+          branch = s.branches[idx]
+          branch.kind.null? ? nil : branch
+        else
+          s.kind.null? ? nil : s
+        end
+      end
+
+      @[AlwaysInline]
+      private def self.read_i32_field(io : IO, s : Arrow::Avro::Schema) : Int32?
+        eff = unwrap_schema(io, s)
+        return nil unless eff
+        Arrow::Avro::BinaryDecoder.read_zigzag_int(io)
+      end
+
+      @[AlwaysInline]
+      private def self.read_i64_field(io : IO, s : Arrow::Avro::Schema) : Int64?
+        eff = unwrap_schema(io, s)
+        return nil unless eff
+        case eff.kind
+        when .int? then Arrow::Avro::BinaryDecoder.read_zigzag_int(io).to_i64
+        else            Arrow::Avro::BinaryDecoder.read_zigzag_long(io)
+        end
+      end
+
+      @[AlwaysInline]
+      private def self.read_str_field(io : IO, s : Arrow::Avro::Schema) : String?
+        eff = unwrap_schema(io, s)
+        return nil unless eff
+        Arrow::Avro::BinaryDecoder.read_string(io)
       end
 
       def to_json_string : String
