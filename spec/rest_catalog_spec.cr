@@ -66,7 +66,15 @@ describe "Arrow::Iceberg REST Catalog (RestClient + RestServer)" do
         created.metadata_location.should end_with("/metadata/v1.metadata.json")
         created.metadata.table_uuid.should_not be_empty
         client.table_exists?(["analytics"], "orders").should be_true
-        client.list_tables(["analytics"]).map(&.name).should eq(["orders"])
+        client.list_tables(["analytics"]).should eq(["orders"])
+        client.list_table_identifiers(["analytics"]).map(&.name).should eq(["orders"])
+
+        # Uniform Arrow::Dataset::Catalog conformance
+        ds_catalog : Arrow::Dataset::Catalog = client
+        ds_catalog.list_namespaces.should eq([["analytics"], ["corp"]])
+        ds_catalog.list_tables(["analytics"]).should eq(["orders"])
+        ds_catalog.table_exists?(["analytics"], "orders").should be_true
+        ds_catalog.open_table(["analytics"], "orders").schema.should eq(orders_schema)
 
         # 6. Append two batches via REST atomic OCC commit
         b1 = Arrow::RecordBatch.new(orders_schema, [
@@ -155,7 +163,8 @@ describe "Arrow::Iceberg REST Catalog (RestClient + RestServer)" do
           client.list_tables(["analytics"]).should be_empty
           client.table_exists?(["analytics"], "orders").should be_false
           client.table_exists?(["corp", "finance"], "orders_v2").should be_true
-          client.list_tables(["corp", "finance"]).map(&.name).should eq(["orders_v2"])
+          client.list_tables(["corp", "finance"]).should eq(["orders_v2"])
+          client.list_table_identifiers(["corp", "finance"]).map(&.name).should eq(["orders_v2"])
 
           renamed_tbl = client.open_table(["corp", "finance"], "orders_v2")
           renamed_tbl.snapshots.size.should eq(2)
@@ -168,6 +177,12 @@ describe "Arrow::Iceberg REST Catalog (RestClient + RestServer)" do
           client.table_exists?(["corp", "finance"], "orders_v2").should be_false
           client.drop_namespace(["corp", "finance"])
           client.namespace_exists?(["corp", "finance"]).should be_false
+
+          # Verify Arrow::Dataset::Catalog#drop_table works through the uniform interface
+          client.create_table(["analytics"], "temp_tbl", orders_schema)
+          ds_catalog.table_exists?(["analytics"], "temp_tbl").should be_true
+          ds_catalog.drop_table(["analytics"], "temp_tbl")
+          ds_catalog.table_exists?(["analytics"], "temp_tbl").should be_false
         ensure
           b1.release
           b2.release
@@ -282,6 +297,40 @@ describe "Arrow::Iceberg REST Catalog (RestClient + RestServer)" do
         4.times { done.receive }
         wins.get.should eq(1)
         conflicts.get.should eq(3)
+
+        # Concurrent RestClient#append_batches with OCC.retry: all 3 concurrent writers succeed!
+        client.create_table(["ns"], "concurrent_appends", s0)
+        append_done = Channel(Exception?).new(3)
+        3.times do |i|
+          spawn do
+            begin
+              b = Arrow::RecordBatch.new(s0, [
+                Arrow::Int64Array.from_values([i.to_i64 + 1_i64], pool: pool),
+              ] of Arrow::ColumnArray)
+              begin
+                client.append_batches(["ns"], "concurrent_appends", [b], pool: pool)
+              ensure
+                b.release
+              end
+              append_done.send(nil)
+            rescue ex
+              append_done.send(ex)
+            end
+          end
+        end
+        3.times do
+          err = append_done.receive
+          err.should be_nil
+        end
+
+        conc_tbl = client.open_table(["ns"], "concurrent_appends")
+        conc_batches = conc_tbl.read_batches(pool: pool)
+        begin
+          ids = conc_batches.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }.sort!
+          ids.should eq([1_i64, 2_i64, 3_i64])
+        ensure
+          conc_batches.each(&.release)
+        end
       end
     end
   end

@@ -437,6 +437,8 @@ module Arrow
     # - Table CRUD, existence checks, rename, and OCC atomic commits (mapping HTTP 409 to `ConflictError`)
     # - Direct opening of live Arrow-native `IcebergTable` instances backed by `::ObjectStore`
     class RestClient
+      include Arrow::Dataset::Catalog
+
       getter base_url : String
       getter warehouse : String?
       getter prefix : String?
@@ -618,12 +620,19 @@ module Arrow
         nil
       end
 
-      # Lists tables in a namespace (`GET /v1/[{prefix}/]namespaces/{ns}/tables`).
-      def list_tables(namespace : Array(String) | String) : Array(TableIdentifier)
+      # Lists table identifiers in a namespace (`GET /v1/[{prefix}/]namespaces/{ns}/tables`).
+      def list_table_identifiers(namespace : Array(String) | String) : Array(TableIdentifier)
         enc = RestEncoding.encode_namespace(namespace)
         parsed = request_json("GET", "#{v1_prefix}/namespaces/#{enc}/tables").not_nil!
         raw = parsed["identifiers"]?.try(&.as_a?) || [] of JSON::Any
         raw.map { |id| TableIdentifier.from_json_any(id) }
+      end
+
+      # Lists table names in a namespace (`GET /v1/[{prefix}/]namespaces/{ns}/tables`).
+      # Conforms to `Arrow::Dataset::Catalog#list_tables`. Call `#list_table_identifiers`
+      # to obtain full `TableIdentifier` structs.
+      def list_tables(namespace : Array(String) | String) : Array(String)
+        list_table_identifiers(namespace).map(&.name)
       end
 
       # Checks whether a table exists (`HEAD /v1/[{prefix}/]namespaces/{ns}/tables/{table}`).
@@ -732,7 +741,8 @@ module Arrow
 
       # Writes `batches` to a Parquet data file + Avro manifest + Avro manifest list in
       # the table's `ObjectStore` and atomically commits the new snapshot via REST OCC
-      # (`assert-table-uuid` + `assert-ref-snapshot-id` + `add-snapshot` + `set-snapshot-ref`).
+      # (`assert-table-uuid` + `assert-ref-snapshot-id` + `add-snapshot` + `set-snapshot-ref`)
+      # with `Arrow::Dataset::OCC.retry` backoff on transient 409 conflicts.
       def append_batches(
         namespace : Array(String) | String,
         name : String,
@@ -741,127 +751,59 @@ module Arrow
         partition_values : Hash(String, String) = {} of String => String,
         timestamp_ms : Int64? = nil,
         options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
+        max_retries : Int32 = 5,
       ) : LoadTableResponse
         loaded = load_table(namespace, name)
         meta = loaded.metadata
         store, table_path = resolve_store(meta.location)
         clean_path = table_path.rstrip('/')
-        cur_schema = meta.current_schema
-        spec = meta.default_partition_spec
-        write_schema = batches.first?.try(&.schema) || cur_schema.to_arrow_schema
+        data_file = IcebergTable.stage_data_file(
+          store,
+          clean_path,
+          meta,
+          batches,
+          pool: pool,
+          partition_values: partition_values,
+          options: options,
+        )
 
-        part_tuple = partition_values.dup
-        if !spec.unpartitioned? && (first_batch = batches.find { |b| b.row_count > 0 })
-          first_row = first_batch.selection ? first_batch.selection.not_nil![0].to_i32 : 0
-          spec.fields.each do |pf|
-            next if part_tuple.has_key?(pf.name)
-            if src_field = cur_schema.field_by_id(pf.source_id)
-              if col_idx = first_batch.schema.index_of?(src_field.name)
-                val = StatsCollector.extract_value(first_batch[col_idx], first_row)
-                if pv = PartitionTransform.apply(pf.transform, val, src_field.to_arrow_type)
-                  part_tuple[pf.name] = pv
-                end
-              end
-            end
+        Arrow::Dataset::OCC.retry(max_retries: max_retries) do |attempt|
+          if attempt > 0
+            loaded = load_table(namespace, name)
+            meta = loaded.metadata
+            store, table_path = resolve_store(meta.location)
+            clean_path = table_path.rstrip('/')
           end
-        end
 
-        stats = StatsCollector.collect(batches, cur_schema)
-        parquet_io = IO::Memory.new(65_536)
-        Arrow::Parquet::Writer.write_batches(batches, write_schema, parquet_io, pool, options)
-        parquet_bytes = parquet_io.to_slice
-
-        fname = "part-#{UUID.random}.parquet"
-        rel_data_path = if part_tuple.empty?
-                          "data/#{fname}"
+          p_manifests = if ps = meta.current_snapshot
+                          raw_list = store.get(Arrow::Dataset::StorePaths.resolve(clean_path, ps.manifest_list))
+                          ManifestList.parse(raw_list).manifests.dup
                         else
-                          segs = part_tuple.map { |k, v| "#{k}=#{v}" }.join('/')
-                          "data/#{segs}/#{fname}"
+                          [] of ManifestFile
                         end
-        store.put(join_path(clean_path, rel_data_path), parquet_bytes)
 
-        data_file = DataFile.new(
-          file_path: rel_data_path,
-          record_count: stats.record_count,
-          file_size_in_bytes: parquet_bytes.size.to_i64,
-          file_format: "PARQUET",
-          partition: part_tuple,
-          lower_bounds: stats.lower_bounds,
-          upper_bounds: stats.upper_bounds,
-          null_value_counts: stats.null_value_counts,
-        )
+          new_snap, _ = IcebergTable.stage_append_snapshot(
+            store,
+            clean_path,
+            meta,
+            data_file,
+            p_manifests,
+            timestamp_ms: timestamp_ms,
+          )
 
-        new_seq = meta.last_sequence_number + 1_i64
-        snap_ts = timestamp_ms || Time.utc.to_unix_ms
-        max_existing = meta.snapshots.max_of?(&.snapshot_id) || 0_i64
-        snap_id = snap_ts > max_existing ? snap_ts : (max_existing + 1_i64)
-        parent_snap = meta.current_snapshot
-
-        entry = ManifestEntry.new(
-          status: ManifestEntryStatus::Added,
-          snapshot_id: snap_id,
-          data_file: data_file,
-          sequence_number: new_seq,
-        )
-        manifest_rel_path = "metadata/snap-#{snap_id}-m0.avro"
-        mf, manifest_avro = ManifestFile.build_avro(
-          manifest_path: manifest_rel_path,
-          iceberg_schema: cur_schema,
-          partition_spec: spec,
-          sequence_number: new_seq,
-          snapshot_id: snap_id,
-          entries: [entry],
-        )
-        store.put(join_path(clean_path, manifest_rel_path), manifest_avro)
-
-        manifests = if ps = parent_snap
-                      raw_list = store.get(join_path(clean_path, ps.manifest_list))
-                      ManifestList.parse(raw_list).manifests.dup
-                    else
-                      [] of ManifestFile
-                    end
-        manifests << mf
-
-        manifest_list_rel_path = "metadata/snap-#{snap_id}-manifest-list.avro"
-        mlist_avro = ManifestList.new(manifests).to_avro_ocf(
-          snapshot_id: snap_id,
-          parent_snapshot_id: parent_snap.try(&.snapshot_id),
-          sequence_number: new_seq,
-        )
-        store.put(join_path(clean_path, manifest_list_rel_path), mlist_avro)
-
-        prev_records = parent_snap.try(&.summary["total-records"]?.try(&.to_i64?)) || 0_i64
-        prev_files = parent_snap.try(&.summary["total-data-files"]?.try(&.to_i64?)) || 0_i64
-        summary = {
-          "operation"        => "append",
-          "added-data-files" => "1",
-          "added-records"    => stats.record_count.to_s,
-          "total-data-files" => (prev_files + 1_i64).to_s,
-          "total-records"    => (prev_records + stats.record_count).to_s,
-        }
-
-        new_snap = IcebergSnapshot.new(
-          snapshot_id: snap_id,
-          parent_snapshot_id: parent_snap.try(&.snapshot_id),
-          sequence_number: new_seq,
-          timestamp_ms: snap_ts,
-          manifest_list: manifest_list_rel_path,
-          summary: summary,
-          schema_id: cur_schema.schema_id,
-        )
-
-        commit_table(
-          namespace,
-          name,
-          requirements: [
-            TableRequirement.assert_table_uuid(meta.table_uuid),
-            TableRequirement.assert_ref_snapshot_id("main", meta.current_snapshot_id),
-          ],
-          updates: [
-            TableUpdate.add_snapshot(new_snap),
-            TableUpdate.set_snapshot_ref("main", snap_id, "branch"),
-          ],
-        )
+          commit_table(
+            namespace,
+            name,
+            requirements: [
+              TableRequirement.assert_table_uuid(meta.table_uuid),
+              TableRequirement.assert_ref_snapshot_id("main", meta.current_snapshot_id),
+            ],
+            updates: [
+              TableUpdate.add_snapshot(new_snap),
+              TableUpdate.set_snapshot_ref("main", new_snap.snapshot_id, "branch"),
+            ],
+          )
+        end
       end
 
       # Drops a table (`DELETE /v1/[{prefix}/]namespaces/{ns}/tables/{table}`).
@@ -918,11 +860,6 @@ module Arrow
         else
           "#{base_path}/v1"
         end
-      end
-
-      private def join_path(root : String, rel : String) : String
-        clean_rel = rel.lstrip('/')
-        root.empty? ? clean_rel : "#{root}/#{clean_rel}"
       end
 
       private def resolve_bearer_token(force_refresh : Bool = false) : String?
@@ -1753,16 +1690,13 @@ module Arrow
       private def extract_store_path(location : String, fallback_rel : String) : String
         if idx = location.index("://")
           location[(idx + 3)..].rstrip('/')
-        elsif @warehouse_prefix.empty?
-          fallback_rel
         else
-          "#{@warehouse_prefix}/#{fallback_rel}"
+          Arrow::Dataset::StorePaths.join(@warehouse_prefix, fallback_rel)
         end
       end
 
       private def join_store_path(root : String, rel : String) : String
-        clean_rel = rel.lstrip('/')
-        root.empty? ? clean_rel : "#{root}/#{clean_rel}"
+        Arrow::Dataset::StorePaths.resolve(root, rel)
       end
 
       private def write_table_response(context : HTTP::Server::Context, status : Int32, stored : StoredTable) : Nil

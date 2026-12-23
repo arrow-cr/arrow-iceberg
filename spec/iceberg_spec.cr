@@ -35,7 +35,7 @@ describe Arrow::Iceberg do
       ] of Arrow::ColumnArray)
 
       begin
-        snap1 = table.append([b_us], pool, partition_values: {"region" => "us"}, timestamp_ms: 1_700_000_001_000_i64)
+        snap1 = table.append_snapshot([b_us], pool, partition_values: {"region" => "us"}, timestamp_ms: 1_700_000_001_000_i64)
         snap1.sequence_number.should eq(1_i64)
         snap1.parent_snapshot_id.should be_nil
         store.exists?("warehouse/orders/#{snap1.manifest_list}").should be_true
@@ -46,7 +46,7 @@ describe Arrow::Iceberg do
         store.exists?("warehouse/orders/metadata/v2.metadata.json").should be_true
         String.new(store.get("warehouse/orders/metadata/version-hint.text")).should eq("2")
 
-        snap2 = table.append([b_eu], pool, partition_values: {"region" => "eu"}, timestamp_ms: 1_700_000_002_000_i64)
+        snap2 = table.append_snapshot([b_eu], pool, partition_values: {"region" => "eu"}, timestamp_ms: 1_700_000_002_000_i64)
         snap2.sequence_number.should eq(2_i64)
         snap2.parent_snapshot_id.should eq(snap1.snapshot_id)
         store.exists?("warehouse/orders/metadata/v3.metadata.json").should be_true
@@ -137,9 +137,9 @@ describe Arrow::Iceberg do
         t3 = 1_700_000_030_000_i64
         t4 = 1_700_000_040_000_i64
 
-        snap1 = table.append([b_us], pool, partition_values: {"region" => "us"}, timestamp_ms: t1)
-        snap2 = table.append([b_eu], pool, partition_values: {"region" => "eu"}, timestamp_ms: t2)
-        snap3 = table.append([b_us2], pool, partition_values: {"region" => "us"}, timestamp_ms: t3)
+        snap1 = table.append_snapshot([b_us], pool, partition_values: {"region" => "us"}, timestamp_ms: t1)
+        snap2 = table.append_snapshot([b_eu], pool, partition_values: {"region" => "eu"}, timestamp_ms: t2)
+        snap3 = table.append_snapshot([b_us2], pool, partition_values: {"region" => "us"}, timestamp_ms: t3)
 
         table.snapshots.size.should eq(3)
         table.snapshot(snapshot_id: snap1.snapshot_id).try(&.snapshot_id).should eq(snap1.snapshot_id)
@@ -231,11 +231,11 @@ describe Arrow::Iceberg do
       ] of Arrow::ColumnArray)
 
       begin
-        s1 = table.append([b1], pool, timestamp_ms: 1_700_000_001_000_i64)
+        s1 = table.append_snapshot([b1], pool, timestamp_ms: 1_700_000_001_000_i64)
         data_file = table.active_files.first
 
-        # Delete row positions 1 (id=20) and 3 (id=40)
-        s2 = table.write_position_deletes({data_file.file_path => [1_i64, 3_i64]}, pool: pool, timestamp_ms: 1_700_000_002_000_i64)
+        # Delete row positions 1 (id=20) and 3 (id=40), passing unsorted duplicates to verify dedup/sort
+        s2 = table.write_position_deletes({data_file.file_path => [3_i64, 1_i64, 3_i64, 1_i64]}, pool: pool, timestamp_ms: 1_700_000_002_000_i64)
         s2.summary["added-delete-files"].should eq("1")
         s2.summary["added-position-deletes"].should eq("2")
         table.active_delete_files.size.should eq(1)
@@ -308,7 +308,7 @@ describe Arrow::Iceberg do
       ] of Arrow::ColumnArray)
 
       begin
-        snap1 = table.append([b0], pool, timestamp_ms: 1_700_000_100_000_i64)
+        snap1 = table.append_snapshot([b0], pool, timestamp_ms: 1_700_000_100_000_i64)
         evolved_meta = table.evolve_schema(schema_v1)
 
         evolved_meta.current_schema_id.should eq(1)
@@ -517,9 +517,9 @@ describe Arrow::Iceberg do
       ] of Arrow::ColumnArray)
 
       begin
-        s1 = table.append([b1], pool, timestamp_ms: 1_700_000_001_000_i64)
+        s1 = table.append_snapshot([b1], pool, timestamp_ms: 1_700_000_001_000_i64)
         f1 = table.active_files(snapshot_id: s1.snapshot_id).first.file_path
-        s2 = table.append([b2], pool, timestamp_ms: 1_700_000_002_000_i64)
+        s2 = table.append_snapshot([b2], pool, timestamp_ms: 1_700_000_002_000_i64)
         s3 = table.delete_files([f1], timestamp_ms: 1_700_000_003_000_i64)
 
         # Verify v2 metadata JSON includes required sort-orders, refs, and schema.name-mapping.default
@@ -1129,8 +1129,8 @@ describe Arrow::Iceberg do
         ] of Arrow::ColumnArray)
 
         begin
-          s1 = table.append([b1], pool, timestamp_ms: 1_700_000_001_000_i64, options: opts)
-          s2 = table.append([b2], pool, timestamp_ms: 1_700_000_002_000_i64, options: opts)
+          s1 = table.append_snapshot([b1], pool, timestamp_ms: 1_700_000_001_000_i64, options: opts)
+          s2 = table.append_snapshot([b2], pool, timestamp_ms: 1_700_000_002_000_i64, options: opts)
           s2.parent_snapshot_id.should eq(s1.snapshot_id)
           s2.summary["total-records"].should eq("6")
 
@@ -1298,10 +1298,341 @@ describe Arrow::Iceberg do
         ensure
           stream.close
         end
+
+        # WritableTable#append_stream round-trip with zero leaks
+        dest_tbl = Arrow::Iceberg::IcebergTable.create(store, "warehouse/dataset_dest", schema)
+        dest_writable : Arrow::Dataset::WritableTable = dest_tbl
+        dest_snap = dest_writable.append_stream(readable.scan(pool: pool), pool: pool)
+        dest_snap.should be > 0_i64
+        dest_batches = dest_tbl.read_batches(pool: pool)
+        begin
+          dest_batches.sum(&.row_count).should eq(4)
+        ensure
+          dest_batches.each(&.release)
+        end
       ensure
         b1.release
         b2.release
       end
     end
+  end
+
+  it "conforms to Arrow::Dataset::VersionedTable, wires metrics/bloom_cache, normalizes ISO date predicates, and includes error markers" do
+    with_checked_pool do |pool|
+      store = ObjectStore::MemoryObjectStore.new
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("event_date", Arrow::DataType.date32, nullable: false),
+      ])
+
+      d_jan = Arrow::Predicate.parse_partition_value("2025-01-15", Arrow::DataType.date32).as(Int32)
+      d_aug = Arrow::Predicate.parse_partition_value("2025-08-20", Arrow::DataType.date32).as(Int32)
+
+      tbl = Arrow::Iceberg::IcebergTable.create(store, "warehouse/versioned_iface", schema)
+      vt : Arrow::Dataset::VersionedTable = tbl
+      vt.current_snapshot_id.should be_nil
+      vt.pinned_snapshot_id.should be_nil
+      vt.pinned?.should be_false
+      vt.snapshot_history.should be_empty
+
+      b1 = Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+        Arrow::Int32Array.from_values([d_jan, d_jan], pool: pool, data_type: Arrow::DataType.date32),
+      ] of Arrow::ColumnArray)
+      b2 = Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values([3_i64, 4_i64], pool: pool),
+        Arrow::Int32Array.from_values([d_aug, d_aug], pool: pool, data_type: Arrow::DataType.date32),
+      ] of Arrow::ColumnArray)
+
+      begin
+        t1 = 1_700_000_010_000_i64
+        t2 = 1_700_000_020_000_i64
+        sid1 = tbl.append([b1], pool, timestamp_ms: t1)
+        sid2 = tbl.append([b2], pool, timestamp_ms: t2)
+
+        vt.current_snapshot_id.should eq(sid2)
+        vt.pinned?.should be_false
+        hist = vt.snapshot_history
+        hist.size.should eq(2)
+        hist[0].id.should eq(sid1)
+        hist[0].timestamp_ms.should eq(t1)
+        hist[0].parent_id.should be_nil
+        hist[0].operation.should eq("append")
+        hist[1].id.should eq(sid2)
+        hist[1].parent_id.should eq(sid1)
+
+        pinned_id = vt.at_snapshot(sid1)
+        pinned_id.pinned?.should be_true
+        pinned_id.pinned_snapshot_id.should eq(sid1)
+        pinned_id.current_snapshot_id.should eq(sid1)
+
+        pinned_ts = vt.as_of(t1 + 500_i64)
+        pinned_ts.pinned?.should be_true
+        pinned_ts.pinned_snapshot_id.should eq(sid1)
+        pinned_ts.current_snapshot_id.should eq(sid1)
+
+        # ISO-8601 date string predicate normalization + ReadMetrics + BloomFilterCache wiring
+        metrics = Arrow::Stats::ReadMetrics.new
+        bloom_cache = Arrow::Stats::BloomFilterCache.new
+        plan = tbl.plan_scan(
+          predicates: [Arrow::Predicate.gte("event_date", "2025-06-01")],
+          columns: ["id"],
+          metrics: metrics,
+          bloom_cache: bloom_cache,
+        )
+        plan.file_count.should eq(1)
+        plan.pruned_files.should eq(1)
+        metrics.files_total.should eq(2_i64)
+        metrics.files_pruned.should eq(1_i64)
+
+        batches = plan.read_batches(pool: pool, metrics: metrics, bloom_cache: bloom_cache)
+        begin
+          ids = batches.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }.sort!
+          ids.should eq([3_i64, 4_i64])
+          metrics.files_read.should eq(1_i64)
+          metrics.row_groups_read.should eq(1_i64)
+          metrics.rows_read.should eq(2_i64)
+        ensure
+          batches.each(&.release)
+        end
+
+        # Error marker modules: rescue uniformly via Arrow::Dataset markers
+        caught_not_found = false
+        begin
+          Arrow::Iceberg::IcebergTable.open(store, "warehouse/does_not_exist")
+        rescue Arrow::Dataset::NotFoundError
+          caught_not_found = true
+        end
+        caught_not_found.should be_true
+
+        caught_conflict = false
+        begin
+          Arrow::Iceberg::IcebergTable.create(store, "warehouse/versioned_iface", schema)
+        rescue Arrow::Dataset::ConflictError
+          caught_conflict = true
+        end
+        caught_conflict.should be_true
+
+        caught_exists = false
+        begin
+          raise Arrow::Iceberg::AlreadyExistsError.new("dup")
+        rescue Arrow::Dataset::AlreadyExistsError
+          caught_exists = true
+        end
+        caught_exists.should be_true
+      ensure
+        b1.release
+        b2.release
+      end
+    end
+  end
+
+  it "shares all 4 caches across at_snapshot and as_of handles" do
+    with_checked_pool do |pool|
+      base_store = ObjectStore::MemoryObjectStore.new
+      get_counts = Hash(String, Int32).new(0)
+      counting_store = CountingObjectStore.new(base_store, get_counts)
+
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+      ])
+
+      tbl = Arrow::Iceberg::IcebergTable.create(counting_store, "warehouse/cache_share", schema)
+      b1 = Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+      ] of Arrow::ColumnArray)
+      b2 = Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values([3_i64, 4_i64], pool: pool),
+      ] of Arrow::ColumnArray)
+
+      begin
+        t1 = 1_700_000_010_000_i64
+        t2 = 1_700_000_020_000_i64
+        s1 = tbl.append([b1], pool, timestamp_ms: t1)
+        tbl.append([b2], pool, timestamp_ms: t2)
+
+        pinned_snap = tbl.at_snapshot(s1)
+        pinned_ts = tbl.as_of(t1 + 100_i64)
+
+        # ParquetMetaCache is the exact same shared instance across parent and pinned views
+        pinned_snap.parquet_meta_cache.same?(tbl.parquet_meta_cache).should be_true
+        pinned_ts.parquet_meta_cache.same?(tbl.parquet_meta_cache).should be_true
+
+        # First read through pinned_snap populates shared snapshot_data/delete/parquet_meta caches
+        get_counts.clear
+        r1 = pinned_snap.read_batches(pool: pool)
+        begin
+          r1.sum(&.row_count).should eq(2)
+        ensure
+          r1.each(&.release)
+        end
+        manifest_reads_first = get_counts.select { |k, _| k.ends_with?(".avro") }.values.sum
+        manifest_reads_first.should be > 0
+        tbl.parquet_meta_cache.size.should eq(1)
+
+        # Second read through pinned_ts (same snapshot s1) hits shared caches -> 0 manifest reads!
+        get_counts.clear
+        r2 = pinned_ts.read_batches(pool: pool)
+        begin
+          r2.sum(&.row_count).should eq(2)
+        ensure
+          r2.each(&.release)
+        end
+        manifest_reads_second = get_counts.select { |k, _| k.ends_with?(".avro") }.values.sum
+        manifest_reads_second.should eq(0)
+        tbl.parquet_meta_cache.size.should eq(1)
+      ensure
+        b1.release
+        b2.release
+      end
+    end
+  end
+
+  it "forbids mutating operations on pinned at_snapshot and as_of handles" do
+    with_checked_pool do |pool|
+      store = ObjectStore::MemoryObjectStore.new
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+      ])
+      evolved_schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("extra", Arrow::DataType.utf8_view, nullable: true),
+      ])
+
+      tbl = Arrow::Iceberg::IcebergTable.create(store, "warehouse/pinned_guard", schema)
+      b1 = Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+      ] of Arrow::ColumnArray)
+
+      begin
+        t1 = 1_700_000_010_000_i64
+        s1 = tbl.append([b1], pool, timestamp_ms: t1)
+        data_file = tbl.active_files.first
+        dummy_del = Arrow::Iceberg::DataFile.new(
+          file_path: "data/del.parquet",
+          record_count: 1_i64,
+          file_size_in_bytes: 64_i64,
+          content: Arrow::Iceberg::DataFile::CONTENT_POSITION_DELETES,
+        )
+
+        # Test at_snapshot, as_of matching a snapshot, and as_of predating all snapshots
+        pinned_handles = [
+          tbl.at_snapshot(s1),
+          tbl.as_of(t1 + 500_i64),
+          tbl.as_of(t1 - 10_000_i64),
+        ]
+
+        pinned_handles.each do |pinned|
+          pinned.pinned?.should be_true
+
+          expect_raises(Arrow::Iceberg::Error, /pinned/) { pinned.append([b1], pool) }
+          expect_raises(Arrow::Iceberg::Error, /pinned/) { pinned.append_snapshot([b1], pool) }
+          expect_raises(Arrow::Iceberg::Error, /pinned/) { pinned.delete_files([data_file.file_path]) }
+          expect_raises(Arrow::Iceberg::Error, /pinned/) { pinned.add_delete_file(dummy_del) }
+          expect_raises(Arrow::Iceberg::Error, /pinned/) { pinned.write_position_deletes({data_file.file_path => [0_i64]}, pool: pool) }
+          expect_raises(Arrow::Iceberg::Error, /pinned/) { pinned.evolve_schema(evolved_schema) }
+          expect_raises(Arrow::Iceberg::Error, /pinned/) { pinned.add_column("extra", Arrow::DataType.utf8_view) }
+        end
+
+        # Verify no extra metadata versions were written by rejected mutations
+        tbl.refresh
+        tbl.metadata.metadata_version.should eq(2)
+      ensure
+        b1.release
+      end
+    end
+  end
+
+  it "retries transient OCC conflicts automatically on IcebergTable commits" do
+    with_checked_pool do |pool|
+      store = ObjectStore::MemoryObjectStore.new
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+      ])
+
+      t1 = Arrow::Iceberg::IcebergTable.create(store, "warehouse/occ_retry", schema)
+      t2 = Arrow::Iceberg::IcebergTable.open(store, "warehouse/occ_retry")
+
+      # Pre-populate v2.metadata.json behind t2's back by having t1 commit first,
+      # AND inject a stale version-hint.text to simulate a racing writer between
+      # put_if_absent and version-hint update!
+      b1 = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([1_i64], pool: pool)] of Arrow::ColumnArray)
+      b2 = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([2_i64], pool: pool)] of Arrow::ColumnArray)
+
+      begin
+        t1.append([b1], pool, timestamp_ms: 1_700_000_001_000_i64)
+        # Simulate lagging version-hint.text still at "1" while v2.metadata.json exists
+        store.put("warehouse/occ_retry/metadata/version-hint.text", "1".to_slice)
+
+        # With max_retries: 0, conflict propagates as Arrow::Dataset::ConflictError
+        expect_raises(Arrow::Dataset::ConflictError) do
+          t2.append([b2], pool, timestamp_ms: 1_700_000_002_000_i64, max_retries: 0)
+        end
+
+        # With default OCC retries, t2 discovers v2 via bypass_hint refresh and commits v3 cleanly
+        sid2 = t2.append([b2], pool, timestamp_ms: 1_700_000_002_000_i64)
+        sid2.should be > 0_i64
+        t2.metadata.metadata_version.should eq(3)
+
+        all = t2.read_batches(pool: pool)
+        begin
+          ids = all.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }.sort!
+          ids.should eq([1_i64, 2_i64])
+        ensure
+          all.each(&.release)
+        end
+      ensure
+        b1.release
+        b2.release
+      end
+    end
+  end
+end
+
+private class CountingObjectStore
+  include ObjectStore
+
+  def initialize(@inner : ObjectStore::MemoryObjectStore, @get_counts : Hash(String, Int32))
+  end
+
+  def put(path : String, data : Bytes) : Nil
+    @inner.put(path, data)
+  end
+
+  def put_if_absent(path : String, data : Bytes) : Bool
+    @inner.put_if_absent(path, data)
+  end
+
+  def get(path : String) : Bytes
+    @get_counts[path] += 1
+    @inner.get(path)
+  end
+
+  def get_if_exists(path : String) : Bytes?
+    @inner.get_if_exists(path)
+  end
+
+  def get_range(path : String, offset : Int64, length : Int64) : Bytes
+    @inner.get_range(path, offset, length)
+  end
+
+  def head(path : String) : ObjectStore::ObjectMeta
+    @inner.head(path)
+  end
+
+  def head_size(path : String) : Int64
+    @inner.head_size(path)
+  end
+
+  def exists?(path : String) : Bool
+    @inner.exists?(path)
+  end
+
+  def delete(path : String) : Nil
+    @inner.delete(path)
+  end
+
+  def list(prefix : String = "") : Array(String)
+    @inner.list(prefix)
   end
 end
