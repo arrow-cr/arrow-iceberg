@@ -801,7 +801,7 @@ module Arrow
         getter schema : Arrow::Schema
 
         @channel : Channel(ChannelItem)
-        @cancellation : Arrow::CancellationToken
+        @local_cancel : Arrow::CancellationToken
         @done : WaitGroup
         @closed = Atomic(Bool).new(false)
 
@@ -824,19 +824,22 @@ module Arrow
           ch = Channel(ChannelItem).new(ch_cap)
           done = WaitGroup.new(worker_count)
           narrow_projection = projection ? (projection.size * 2 < full_schema.size) : false
+          # Keep an internal cancellation token for worker teardown so closing this
+          # stream at EOF never cancels the caller's shared query CancellationToken.
+          local_cancel = Arrow::CancellationToken.new
 
           next_idx = Atomic(Int32).new(0)
           remaining = Atomic(Int32).new(worker_count)
           has_error = Atomic(Int32).new(0)
 
-          stream = new(out_schema, ch, cancellation, done)
+          stream = new(out_schema, ch, local_cancel, done)
 
           worker_count.times do
             pctx.spawn do
               sc = ParquetScratchPool.acquire
               begin
                 loop do
-                  break if cancellation.cancelled?
+                  break if local_cancel.cancelled? || cancellation.cancelled?
                   idx = next_idx.add(1)
                   break if idx >= active_files.size
 
@@ -858,7 +861,7 @@ module Arrow
                       end
                       if rows > 0_i64
                         batch = ScanPlan.build_null_batch(out_schema, rows.to_i32, pool)
-                        unless send_batch(ch, cancellation, batch)
+                        unless send_batch(ch, local_cancel, cancellation, batch)
                           break
                         end
                       end
@@ -867,11 +870,11 @@ module Arrow
 
                     rgs = ScanPlan.active_row_groups_for(io, meta, file_schema, parquet_predicates)
                     rgs.each do |(rg, rg_start_row)|
-                      break if cancellation.cancelled?
+                      break if local_cancel.cancelled? || cancellation.cancelled?
                       batch = ScanPlan.decode_row_group(io, rg, file_schema, out_schema, out_map, pool, sc.reader)
                       filtered = ScanPlan.apply_position_deletes(batch, rg_start_row, file_deletes, pool)
                       next unless filtered
-                      break unless send_batch(ch, cancellation, filtered)
+                      break unless send_batch(ch, local_cancel, cancellation, filtered)
                     end
                   ensure
                     io.close unless loaded
@@ -883,7 +886,7 @@ module Arrow
                     ch.send(ex)
                   rescue Channel::ClosedError
                   end
-                  cancellation.cancel
+                  local_cancel.cancel
                 end
               ensure
                 ParquetScratchPool.release(sc)
@@ -902,10 +905,11 @@ module Arrow
 
         private def self.send_batch(
           ch : Channel(ChannelItem),
-          cancel : Arrow::CancellationToken,
+          local_cancel : Arrow::CancellationToken,
+          external_cancel : Arrow::CancellationToken,
           batch : Arrow::RecordBatch,
         ) : Bool
-          if cancel.cancelled?
+          if local_cancel.cancelled? || external_cancel.cancelled?
             batch.release
             return false
           end
@@ -921,7 +925,7 @@ module Arrow
         def initialize(
           @schema : Arrow::Schema,
           @channel : Channel(ChannelItem),
-          @cancellation : Arrow::CancellationToken,
+          @local_cancel : Arrow::CancellationToken,
           @done : WaitGroup,
         )
         end
@@ -947,7 +951,7 @@ module Arrow
           prev = @closed.swap(true)
           return if prev
 
-          @cancellation.cancel
+          @local_cancel.cancel
           @channel.close
           while (queued = @channel.receive?)
             queued.release if queued.is_a?(Arrow::RecordBatch)
