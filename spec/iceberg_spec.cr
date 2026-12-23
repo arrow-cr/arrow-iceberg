@@ -1199,4 +1199,109 @@ describe Arrow::Iceberg do
       end
     end
   end
+
+  it "conforms to Arrow::Dataset::WritableTable, Arrow::Dataset::Table, and Arrow::Dataset::ScanPlan with zero leaks" do
+    with_checked_pool do |pool|
+      store = ObjectStore::MemoryObjectStore.new
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("note", Arrow::DataType.utf8_view, nullable: true),
+      ])
+
+      spec = Arrow::Iceberg::PartitionSpec.identity(schema, ["region"])
+      iceberg_table = Arrow::Iceberg::IcebergTable.create(store, "warehouse/dataset_iface", schema, partition_spec: spec)
+
+      # Type-erased through Arrow::Dataset::WritableTable and Arrow::Dataset::Table
+      writable : Arrow::Dataset::WritableTable = iceberg_table
+      readable : Arrow::Dataset::Table = iceberg_table
+
+      readable.schema.should eq(schema)
+
+      b1 = Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values([1_i64, 2_i64, 3_i64], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["us", "us", "us"], pool: pool),
+        Arrow::Utf8ViewArray.from_nullable(["first", nil, "third"], pool: pool),
+      ] of Arrow::ColumnArray)
+
+      b2 = Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values([4_i64, 5_i64], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["eu", "eu"], pool: pool),
+        Arrow::Utf8ViewArray.from_nullable([nil, nil], pool: pool),
+      ] of Arrow::ColumnArray)
+
+      begin
+        snap_id_1 = writable.append([b1], pool)
+        snap_id_1.should be > 0_i64
+
+        snap_id_2 = writable.append([b2], pool)
+        snap_id_2.should be > snap_id_1
+
+        # Generic Arrow::Dataset::ScanPlan with Arrow::Predicate pruning (partition + IS NOT NULL)
+        plan : Arrow::Dataset::ScanPlan = readable.plan_scan(
+          projection: [0, 1],
+          predicates: [Arrow::Predicate.eq("region", "us")],
+        )
+        plan.full_schema.should eq(schema)
+        plan.schema.column_names.should eq(["id", "region"])
+        plan.file_count.should eq(1)
+        plan.pruned_files.should eq(1)
+        plan.describe.should contain("IcebergScan:")
+
+        # Read via ScanPlan#read_batches (sequential and parallel)
+        [false, true].each do |par|
+          batches = plan.read_batches(pool: pool, parallel: par)
+          begin
+            ids = batches.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }.sort!
+            ids.should eq([1_i64, 2_i64, 3_i64])
+          ensure
+            batches.each(&.release)
+          end
+        end
+
+        # IS NOT NULL prunes the all-null `note` file (b2)
+        not_null_plan : Arrow::Dataset::ScanPlan = readable.plan_scan(
+          predicates: [Arrow::Predicate.is_not_null("note")],
+        )
+        not_null_plan.file_count.should eq(1)
+        not_null_plan.pruned_files.should eq(1)
+
+        # Apply position delete on row 1 (id=2) and read through Arrow::Dataset::Table#read_batches
+        us_file = iceberg_table.active_files(predicates: [Arrow::Predicate.eq("region", "us")]).first
+        iceberg_table.write_position_deletes({us_file.file_path => [1_i64]}, pool: pool)
+
+        all_batches = readable.read_batches(projection: [0], pool: pool)
+        begin
+          ids = [] of Int64
+          all_batches.each do |b|
+            sel = b.selection
+            col = b["id"].as(Arrow::Int64Array)
+            b.row_count.times do |i|
+              phys = sel ? sel[i].to_i32 : i
+              ids << col.raw_value(phys)
+            end
+          end
+          ids.sort!.should eq([1_i64, 3_i64, 4_i64, 5_i64])
+        ensure
+          all_batches.each(&.release)
+        end
+
+        # Limit pushdown through Arrow::Dataset::Table#scan
+        stream = readable.scan(projection: [0], limit: 2_i64, pool: pool)
+        begin
+          limited = stream.collect_batches
+          begin
+            limited.sum(&.row_count).should eq(2)
+          ensure
+            limited.each(&.release)
+          end
+        ensure
+          stream.close
+        end
+      ensure
+        b1.release
+        b2.release
+      end
+    end
+  end
 end

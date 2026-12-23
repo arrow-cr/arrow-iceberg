@@ -1,10 +1,11 @@
 require "json"
 require "arrow-array"
+require "arrow-predicate"
 
 module Arrow
   module Iceberg
     # Pure Arrow scalar value union used for Iceberg partition transforms and predicates.
-    alias ScalarValue = Nil | Bool | Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 | Float32 | Float64 | String | Bytes
+    alias ScalarValue = Arrow::PredicateValue
 
     # A single column definition inside an Apache Iceberg v2 `IcebergSchema`.
     struct IcebergField
