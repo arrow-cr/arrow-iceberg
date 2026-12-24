@@ -24,7 +24,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   arrow-iceberg:
     github: arrow-cr/arrow-iceberg
-    branch: main
+    version: ~> 1.0.0
 ```
 
 **Native prerequisites:** `libzstd-dev`, `libssl-dev`, and `pkg-config` (via `arrow-parquet` and HTTPS REST client).
