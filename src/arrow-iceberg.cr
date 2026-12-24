@@ -16,6 +16,38 @@ require "./arrow/iceberg/table"
 require "./arrow/iceberg/rest_catalog"
 
 module Arrow
+  # Pure-Crystal Apache Iceberg v2 table format and OpenAPI REST Catalog
+  # implementation over `ObjectStore`, `Arrow::Parquet`, `Arrow::Avro`, and
+  # `Arrow::Dataset`.
+  #
+  # ```
+  # require "arrow-iceberg"
+  #
+  # pool = Arrow::MemoryPool.new
+  # store = ObjectStore::MemoryObjectStore.new
+  # schema = Arrow::Schema.new([
+  #   Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+  #   Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
+  # ])
+  #
+  # table = Arrow::Iceberg::IcebergTable.create(store, "warehouse/orders", schema)
+  # batch = Arrow::RecordBatch.new(schema, [
+  #   Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+  #   Arrow::Float64Array.from_values([10.0, 50.0], pool: pool),
+  # ] of Arrow::ColumnArray)
+  # begin
+  #   table.append([batch], pool: pool)
+  # ensure
+  #   batch.release
+  # end
+  #
+  # batches = table.read_batches(
+  #   columns: ["id", "amount"],
+  #   predicates: [Arrow::Predicate.gt("amount", 20.0)],
+  #   pool: pool,
+  # )
+  # batches.each(&.release)
+  # ```
   module Iceberg
     VERSION = "0.1.0"
   end

@@ -428,7 +428,7 @@ module Arrow
       end
     end
 
-    # Apache Iceberg REST Catalog OpenAPI client.
+    # Apache Iceberg REST Catalog OpenAPI client implementing `Arrow::Dataset::Catalog`.
     #
     # Supports:
     # - `GET /v1/config` prefix & warehouse override discovery
@@ -436,6 +436,21 @@ module Arrow
     # - Namespace CRUD with nested `\x1F` encoding (`list`, `create`, `load`, `exists?`, `drop`)
     # - Table CRUD, existence checks, rename, and OCC atomic commits (mapping HTTP 409 to `ConflictError`)
     # - Direct opening of live Arrow-native `IcebergTable` instances backed by `::ObjectStore`
+    #
+    # Note: `#list_tables(namespace) : Array(String)` conforms to `Arrow::Dataset::Catalog`;
+    # call `#list_table_identifiers(namespace) : Array(TableIdentifier)` for full identifiers.
+    #
+    # ```
+    # client = Arrow::Iceberg::RestClient.new(
+    #   "http://127.0.0.1:8181",
+    #   default_store: store,
+    # )
+    # client.create_namespace(["analytics"])
+    # client.create_table(["analytics"], "orders", schema)
+    # names = client.list_tables(["analytics"])             # => ["orders"]
+    # idents = client.list_table_identifiers(["analytics"]) # => [TableIdentifier(["analytics"], "orders")]
+    # table = client.open_table(["analytics"], "orders")
+    # ```
     class RestClient
       include Arrow::Dataset::Catalog
 
@@ -969,6 +984,12 @@ module Arrow
     # control (OCC) metadata locking.
     #
     # Mount directly in `HTTP::Server.new([server])`.
+    #
+    # ```
+    # store = ObjectStore::MemoryObjectStore.new
+    # handler = Arrow::Iceberg::RestServer.new(store, warehouse_uri: "mem://warehouse")
+    # server = HTTP::Server.new([handler])
+    # ```
     class RestServer
       include HTTP::Handler
 

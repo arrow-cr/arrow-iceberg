@@ -31,6 +31,16 @@ module Arrow
 
     # Planned scan over an Apache Iceberg v2 snapshot's pruned Parquet data files
     # and active delete files, executable directly as an `Arrow::BatchStream`.
+    #
+    # ```
+    # plan = table.plan_scan(
+    #   columns: ["id", "amount"],
+    #   predicates: [Arrow::Predicate.gt("amount", 15.0)],
+    # )
+    # puts plan.describe
+    # batches = plan.read_batches(pool: pool)
+    # batches.each(&.release)
+    # ```
     class ScanPlan
       include Arrow::Dataset::ScanPlan
 
@@ -171,9 +181,29 @@ module Arrow
     end
 
     # Arrow-native Apache Iceberg v2 table backed by any `::ObjectStore`.
-    # Supports ACID OCC snapshot commits, data & position-delete file tracking,
-    # Avro manifests via `Arrow::Avro`, schema evolution, partition & min/max
-    # stats pruning, time-travel queries, and zero-copy `Arrow::BatchStream` scans.
+    #
+    # Implements `Arrow::Dataset::WritableTable` and `Arrow::Dataset::VersionedTable`,
+    # supporting ACID OCC snapshot commits, data & position-delete file tracking,
+    # Avro manifests via `Arrow::Avro`, schema evolution (`#evolve_schema`,
+    # `#add_column`), partition & min/max stats pruning with `Arrow::Predicate`,
+    # time-travel queries (`#at_snapshot`, `#as_of`, `#snapshot_history`, `#refresh`),
+    # and zero-copy `Arrow::BatchStream` scans.
+    #
+    # ```
+    # table = Arrow::Iceberg::IcebergTable.create(store, "warehouse/orders", schema)
+    #
+    # # #append returns Int64 snapshot ID (WritableTable); #append_snapshot returns IcebergSnapshot
+    # snap_id = table.append([batch], pool: pool)
+    # table.add_column("tier", Arrow::DataType.utf8_view, nullable: true)
+    #
+    # batches = table.read_batches(
+    #   columns: ["id", "amount", "tier"],
+    #   predicates: [Arrow::Predicate.gt("amount", 10.0)],
+    #   pool: pool,
+    # )
+    # batches.each(&.release)
+    # historical = table.at_snapshot(snap_id)
+    # ```
     class IcebergTable
       include Arrow::Dataset::WritableTable
       include Arrow::Dataset::VersionedTable
@@ -190,6 +220,8 @@ module Arrow
       @snapshot_delete_cache : Hash({Int64, String}, Array(DataFile))
       @manifest_list_cache : Hash({Int64, String}, Array(ManifestFile))
 
+      # Creates a new Apache Iceberg v2 table at `table_path` and commits
+      # `metadata/v1.metadata.json` atomically via `put_if_absent`.
       def self.create(
         store : ::ObjectStore,
         table_path : String,
@@ -223,6 +255,8 @@ module Arrow
         new(store, clean_path, meta, nil, nil)
       end
 
+      # Opens an existing Apache Iceberg v2 table at `table_path`, optionally
+      # pinned to `snapshot_id` or `as_of_timestamp_ms` for time-travel reads.
       def self.open(
         store : ::ObjectStore,
         table_path : String,
@@ -325,6 +359,8 @@ module Arrow
         )
       end
 
+      # Returns chronological snapshot descriptors (`Arrow::Dataset::SnapshotInfo`)
+      # for `Arrow::Dataset::VersionedTable#snapshot_history`.
       def snapshot_history : Array(Arrow::Dataset::SnapshotInfo)
         @metadata.snapshots.map do |s|
           Arrow::Dataset::SnapshotInfo.new(
@@ -420,6 +456,13 @@ module Arrow
         ).snapshot_id
       end
 
+      # Writes `batches` to a Parquet data file, computes Iceberg column bounds,
+      # commits a new Avro manifest + manifest list + `v<N+1>.metadata.json` via OCC
+      # (`put_if_absent` with `Arrow::Dataset::OCC.retry`), and returns the full
+      # committed `IcebergSnapshot`.
+      #
+      # See `#append` for the `Arrow::Dataset::WritableTable` overload returning
+      # only the snapshot ID (`Int64`).
       def append_snapshot(
         batches : Array(Arrow::RecordBatch),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,

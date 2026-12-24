@@ -161,6 +161,12 @@ module Arrow
     end
 
     # Apache Iceberg v2 schema with explicit integer field IDs and schema evolution support.
+    #
+    # ```
+    # arrow_schema = Arrow::Schema.new([Arrow::Field.new("id", Arrow::DataType.int64, nullable: false)])
+    # ischema = Arrow::Iceberg::IcebergSchema.from_arrow_schema(arrow_schema)
+    # evolved = ischema.add_column("tier", Arrow::DataType.utf8_view, nullable: true)
+    # ```
     class IcebergSchema
       getter schema_id : Int32
       getter fields : Array(IcebergField)
@@ -522,6 +528,13 @@ module Arrow
     alias IcebergPartitionField = PartitionField
 
     # Apache Iceberg v2 partition specification.
+    #
+    # ```
+    # spec = Arrow::Iceberg::IcebergPartitionSpec.from_schema(
+    #   arrow_schema,
+    #   [{"region", "identity"}, {"id", "bucket[16]"}],
+    # )
+    # ```
     class IcebergPartitionSpec
       getter spec_id : Int32
       getter fields : Array(PartitionField)

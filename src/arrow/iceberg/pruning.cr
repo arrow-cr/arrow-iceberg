@@ -13,8 +13,7 @@ module Arrow
 
     # Pure Arrow/Iceberg file pruning predicate supporting comparisons (`=`, `!=`,
     # `<`, `<=`, `>`, `>=`), `IN` / `NOT IN` lists, `IS NULL` / `IS NOT NULL`,
-    # `AND` / `OR` / `NOT` combinators, and unified identity with `Arrow::Predicate`
-    # and `Arrow::Parquet::RowGroupPredicate`.
+    # and `AND` / `OR` / `NOT` combinators (alias of canonical `Arrow::Predicate`).
     alias FilePredicate = Arrow::Predicate
 
     # Computes per-column Iceberg `lower_bounds`, `upper_bounds`, `null_value_counts`,
@@ -96,10 +95,15 @@ module Arrow
       end
     end
 
-    # Evaluates `Arrow::Predicate` (`FilePredicate` / `Arrow::Parquet::RowGroupPredicate`)
-    # predicates against Iceberg `DataFile` partition transforms (`identity`, `year`,
-    # `month`, `day`, `bucket[N]`, `truncate[N]`) and per-column min/max/null bounds
+    # Evaluates `Arrow::Predicate` (`FilePredicate`) trees against Iceberg
+    # `DataFile` partition transforms (`identity`, `year`, `month`, `day`,
+    # `bucket[N]`, `truncate[N]`) and per-column min/max/null bounds
     # (delegated to `Arrow::Stats::Pruner`) to skip irrelevant Parquet files before I/O.
+    #
+    # ```
+    # preds = [Arrow::Predicate.gt("amount", 100.0)]
+    # skipped = Arrow::Iceberg::FilePruner.can_prune?(data_file, iceberg_schema, spec, preds)
+    # ```
     module FilePruner
       extend self
 

@@ -76,9 +76,7 @@ module Arrow
       end
     end
 
-    # Shared Avro OCF fast-path reader (zero-DOM null-codec streaming with cached
-    # `Arrow::Avro::Schema` and `OcfReader` fallback for compressed codecs) plus
-    # primitive Avro field decoders used by `ManifestFile` and `ManifestList`.
+    # :nodoc:
     module AvroOcfSupport
       extend self
 
