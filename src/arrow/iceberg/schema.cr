@@ -8,16 +8,39 @@ module Arrow
     alias ScalarValue = Arrow::PredicateValue
 
     # A single column definition inside an Apache Iceberg v2 `IcebergSchema`.
+    #
+    # ```
+    # arrow_field = Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false)
+    # field = Arrow::Iceberg::IcebergField.from_arrow_field(arrow_field, id: 2)
+    # field.type           # => "double"
+    # field.to_arrow_field # => Arrow::Field("amount", Float64, nullable: false)
+    # ```
     struct IcebergField
+      # Unique immutable integer field ID within the table's schema hierarchy.
       getter id : Int32
+
+      # Column name.
       getter name : String
+
+      # Returns `true` if the field is non-nullable (`required: true` in Iceberg).
       getter? required : Bool
+
+      # Canonical Iceberg primitive type string (e.g., `"long"`, `"double"`, `"string"`, `"timestamptz"`).
       getter type : String
+
+      # Optional column documentation string.
       getter doc : String?
+
+      # Optional narrower Arrow type hint preserved for lossless round-tripping (e.g., `"int8"`, `"uint32"`).
       getter arrow_type : String?
+
+      # Optional Arrow time unit name for `timestamp` / `duration` types (e.g., `"nanosecond"`).
       getter arrow_time_unit : String?
+
+      # Optional Arrow timezone string for `timestamptz` / `timestamp` types (e.g., `"UTC"`).
       getter arrow_timezone : String?
 
+      # Creates a new `IcebergField` with explicit Iceberg type metadata and optional Arrow hints.
       def initialize(
         @id : Int32,
         @name : String,
@@ -30,10 +53,12 @@ module Arrow
       )
       end
 
+      # Returns `true` if the column accepts null values (`!required?`).
       def nullable? : Bool
         !@required
       end
 
+      # Converts an `Arrow::Field` into an `IcebergField` assigned the given integer `id`.
       def self.from_arrow_field(field : Arrow::Field, id : Int32) : IcebergField
         iceberg_type, a_type, a_unit, a_tz = arrow_to_iceberg_type(field.data_type)
         doc = field.metadata.try(&.["doc"]?)
@@ -49,6 +74,7 @@ module Arrow
         )
       end
 
+      # Maps this field's Iceberg type (and optional Arrow hints) back to an `Arrow::DataType`.
       def to_arrow_type : Arrow::DataType
         case @arrow_type
         when "int8"   then return Arrow::DataType.int8
@@ -82,11 +108,13 @@ module Arrow
         end
       end
 
+      # Converts this Iceberg field back into an `Arrow::Field`.
       def to_arrow_field : Arrow::Field
         meta = @doc ? {"doc" => @doc.not_nil!} : nil
         Arrow::Field.new(@name, to_arrow_type, nullable: !@required, metadata: meta)
       end
 
+      # Serializes this field to Apache Iceberg v2 JSON format.
       def to_json(json : JSON::Builder) : Nil
         json.object do
           json.field "id", @id
@@ -108,6 +136,7 @@ module Arrow
         end
       end
 
+      # Deserializes an `IcebergField` from parsed Iceberg v2 JSON.
       def self.from_json_any(any : JSON::Any) : IcebergField
         new(
           id: any["id"].as_i,
@@ -168,13 +197,19 @@ module Arrow
     # evolved = ischema.add_column("tier", Arrow::DataType.utf8_view, nullable: true)
     # ```
     class IcebergSchema
+      # Integer schema version identifier within table metadata.
       getter schema_id : Int32
+
+      # Ordered list of `IcebergField` column definitions.
       getter fields : Array(IcebergField)
+
+      # Optional list of field IDs forming the table's row identifier key.
       getter identifier_field_ids : Array(Int32)
 
       @by_id : Hash(Int32, IcebergField)
       @by_name : Hash(String, IcebergField)
 
+      # Creates a new `IcebergSchema` with `schema_id`, `fields`, and optional `identifier_field_ids`.
       def initialize(
         @schema_id : Int32,
         @fields : Array(IcebergField),
@@ -188,6 +223,8 @@ module Arrow
         end
       end
 
+      # Builds an `IcebergSchema` from an `Arrow::Schema`, assigning sequential field IDs
+      # starting from `starting_field_id`.
       def self.from_arrow_schema(
         schema : Arrow::Schema,
         schema_id : Int32 = 0,
@@ -202,18 +239,22 @@ module Arrow
         new(schema_id, fields)
       end
 
+      # Converts this Iceberg schema back into an `Arrow::Schema`.
       def to_arrow_schema : Arrow::Schema
         Arrow::Schema.new(@fields.map(&.to_arrow_field))
       end
 
+      # Looks up an `IcebergField` by its integer `id`, returning `nil` if absent.
       def field_by_id(id : Int32) : IcebergField?
         @by_id[id]?
       end
 
+      # Looks up an `IcebergField` by column `name`, returning `nil` if absent.
       def field_by_name(name : String) : IcebergField?
         @by_name[name]?
       end
 
+      # Returns the highest assigned field ID in `#fields`, or `0` if empty.
       def max_field_id : Int32
         @fields.max_of?(&.id) || 0
       end
@@ -235,6 +276,7 @@ module Arrow
         add_column(afield, new_schema_id: new_schema_id, field_id: field_id)
       end
 
+      # Returns a new `IcebergSchema` with `field` appended and incremented schema/field IDs.
       def add_column(
         field : Arrow::Field,
         new_schema_id : Int32? = nil,
@@ -270,6 +312,7 @@ module Arrow
         {IcebergSchema.new(new_schema_id, evolved_fields, @identifier_field_ids.dup), next_id}
       end
 
+      # Serializes this schema to Apache Iceberg v2 JSON format.
       def to_json(json : JSON::Builder) : Nil
         json.object do
           json.field "type", "struct"
@@ -289,10 +332,12 @@ module Arrow
         end
       end
 
+      # Serializes this schema to a JSON string.
       def to_json_string : String
         JSON.build { |json| to_json(json) }
       end
 
+      # Deserializes an `IcebergSchema` from parsed Iceberg v2 JSON.
       def self.from_json_any(any : JSON::Any) : IcebergSchema
         sid = any["schema-id"]?.try(&.as_i?) || 0
         raw_fields = any["fields"]?.try(&.as_a?) || raise Arrow::SchemaError.new("Iceberg schema missing 'fields'")
@@ -306,6 +351,7 @@ module Arrow
         raise Arrow::SchemaError.new("Invalid Iceberg schema JSON: #{ex.message}")
       end
 
+      # Returns `true` if `other` has the same schema ID, fields, and identifier field IDs.
       def ==(other : IcebergSchema) : Bool
         @schema_id == other.schema_id && @fields == other.fields && @identifier_field_ids == other.identifier_field_ids
       end
@@ -313,12 +359,24 @@ module Arrow
 
     # Iceberg v2 partition transform evaluation and validation:
     # `"identity"`, `"year"`, `"month"`, `"day"`, `"bucket[N]"`, `"truncate[N]"`, `"void"`.
+    #
+    # ```
+    # Arrow::Iceberg::PartitionTransform.validate!("bucket[16]")
+    # Arrow::Iceberg::PartitionTransform.monotonic?("day") # => true
+    # Arrow::Iceberg::PartitionTransform.apply("truncate[3]", "abcdef", Arrow::DataType.utf8_view)
+    # # => "abc"
+    # ```
     module PartitionTransform
       extend self
 
-      BUCKET_RE   = /\Abucket\[(\d+)\]\z/
+      # Regular expression matching parameterized `bucket[N]` partition transforms.
+      BUCKET_RE = /\Abucket\[(\d+)\]\z/
+
+      # Regular expression matching parameterized `truncate[N]` partition transforms.
       TRUNCATE_RE = /\Atruncate\[(\d+)\]\z/
 
+      # Validates that `transform` is a supported Iceberg v2 partition transform string.
+      # Raises `ArgumentError` if unsupported or if `N <= 0` for `bucket[N]` / `truncate[N]`.
       def validate!(transform : String) : Nil
         case transform
         when "identity", "year", "month", "day", "void"
@@ -334,6 +392,8 @@ module Arrow
         end
       end
 
+      # Returns `true` if `transform` preserves ordering for range predicate pruning
+      # (`"identity"`, `"year"`, `"month"`, `"day"`, or `"truncate[N]"`).
       def monotonic?(transform : String) : Bool
         transform == "identity" ||
           transform == "year" ||
@@ -489,12 +549,29 @@ module Arrow
     end
 
     # A single partition transform field inside an `IcebergPartitionSpec`.
+    #
+    # ```
+    # pf = Arrow::Iceberg::PartitionField.new(
+    #   source_id: 1,
+    #   field_id: 1000,
+    #   name: "id_bucket_16",
+    #   transform: "bucket[16]",
+    # )
+    # ```
     struct PartitionField
+      # Field ID of the source column in the table's `IcebergSchema`.
       getter source_id : Int32
+
+      # Unique partition field ID (typically starting at `1000`).
       getter field_id : Int32
+
+      # Partition field name used in manifest tuples and Hive-style paths.
       getter name : String
+
+      # Partition transform expression (e.g., `"identity"`, `"day"`, `"bucket[16]"`).
       getter transform : String
 
+      # Creates a new `PartitionField` and validates `transform` via `PartitionTransform.validate!`.
       def initialize(
         @source_id : Int32,
         @field_id : Int32,
@@ -504,6 +581,7 @@ module Arrow
         PartitionTransform.validate!(@transform)
       end
 
+      # Serializes this partition field to Apache Iceberg v2 JSON format.
       def to_json(json : JSON::Builder) : Nil
         json.object do
           json.field "source-id", @source_id
@@ -513,6 +591,7 @@ module Arrow
         end
       end
 
+      # Deserializes a `PartitionField` from parsed Iceberg v2 JSON.
       def self.from_json_any(any : JSON::Any) : PartitionField
         new(
           source_id: any["source-id"].as_i,
@@ -525,6 +604,7 @@ module Arrow
       end
     end
 
+    # Alias for `PartitionField` using the `Iceberg*` naming convention.
     alias IcebergPartitionField = PartitionField
 
     # Apache Iceberg v2 partition specification.
@@ -536,12 +616,17 @@ module Arrow
     # )
     # ```
     class IcebergPartitionSpec
+      # Integer partition specification identifier within table metadata.
       getter spec_id : Int32
+
+      # Ordered list of `PartitionField` definitions in this specification.
       getter fields : Array(PartitionField)
 
+      # Creates a new `IcebergPartitionSpec` with `spec_id` and `fields`.
       def initialize(@spec_id : Int32 = 0, @fields : Array(PartitionField) = [] of PartitionField)
       end
 
+      # Returns an empty (unpartitioned) `IcebergPartitionSpec` with the given `spec_id`.
       def self.unpartitioned(spec_id : Int32 = 0) : IcebergPartitionSpec
         new(spec_id, [] of PartitionField)
       end
@@ -564,6 +649,7 @@ module Arrow
         new(spec_id, fields)
       end
 
+      # Builds an `IcebergPartitionSpec` from `{column_name, transform}` tuples against an `Arrow::Schema`.
       def self.from_schema(
         schema : Arrow::Schema,
         definitions : Array({String, String}),
@@ -573,6 +659,7 @@ module Arrow
         from_schema(IcebergSchema.from_arrow_schema(schema), definitions, spec_id, starting_field_id)
       end
 
+      # Builds an identity-partitioned `IcebergPartitionSpec` over the listed `columns`.
       def self.identity(
         schema : IcebergSchema | Arrow::Schema,
         columns : Array(String),
@@ -581,14 +668,17 @@ module Arrow
         from_schema(schema, columns.map { |c| {c, "identity"} }, spec_id: spec_id)
       end
 
+      # Returns `true` if this partition specification contains no partition fields.
       def unpartitioned? : Bool
         @fields.empty?
       end
 
+      # Returns the highest assigned partition field ID, or `999` if unpartitioned.
       def max_field_id : Int32
         @fields.max_of?(&.field_id) || 999
       end
 
+      # Serializes this partition specification to Apache Iceberg v2 JSON format.
       def to_json(json : JSON::Builder) : Nil
         json.object do
           json.field "spec-id", @spec_id
@@ -600,6 +690,7 @@ module Arrow
         end
       end
 
+      # Deserializes an `IcebergPartitionSpec` from parsed Iceberg v2 JSON.
       def self.from_json_any(any : JSON::Any) : IcebergPartitionSpec
         spec_id = any["spec-id"]?.try(&.as_i?) || 0
         raw_fields = any["fields"]?.try(&.as_a?) || [] of JSON::Any
@@ -609,11 +700,13 @@ module Arrow
         raise Arrow::SchemaError.new("Invalid Iceberg partition spec JSON: #{ex.message}")
       end
 
+      # Returns `true` if `other` has the same `spec_id` and `fields`.
       def ==(other : IcebergPartitionSpec) : Bool
         @spec_id == other.spec_id && @fields == other.fields
       end
     end
 
+    # Short alias for `IcebergPartitionSpec`.
     alias PartitionSpec = IcebergPartitionSpec
   end
 end

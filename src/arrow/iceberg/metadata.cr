@@ -4,15 +4,40 @@ require "./schema"
 module Arrow
   module Iceberg
     # Immutable point-in-time table snapshot in Apache Iceberg v2.
+    #
+    # ```
+    # snap = Arrow::Iceberg::IcebergSnapshot.new(
+    #   snapshot_id: 1_i64,
+    #   sequence_number: 1_i64,
+    #   timestamp_ms: Time.utc.to_unix_ms,
+    #   manifest_list: "metadata/snap-1-manifest-list.avro",
+    #   summary: {"operation" => "append"},
+    #   schema_id: 0,
+    # )
+    # ```
     class IcebergSnapshot
+      # Unique monotonically assigned snapshot identifier.
       getter snapshot_id : Int64
+
+      # Identifier of the parent snapshot, or `nil` for the first snapshot.
       getter parent_snapshot_id : Int64?
+
+      # Monotonically increasing table sequence number assigned to this snapshot.
       getter sequence_number : Int64
+
+      # Commit timestamp in milliseconds since the Unix epoch.
       getter timestamp_ms : Int64
+
+      # Path to the Avro manifest list file describing this snapshot's manifests.
       getter manifest_list : String
+
+      # Key-value summary map (e.g., `"operation"`, `"added-data-files"`, `"total-records"`).
       getter summary : Hash(String, String)
+
+      # Schema ID active when this snapshot was committed.
       getter schema_id : Int32
 
+      # Creates a new `IcebergSnapshot`.
       def initialize(
         @snapshot_id : Int64,
         @sequence_number : Int64,
@@ -24,6 +49,7 @@ module Arrow
       )
       end
 
+      # Serializes this snapshot to Apache Iceberg v2 JSON format.
       def to_json(json : JSON::Builder) : Nil
         json.object do
           json.field "snapshot-id", @snapshot_id
@@ -42,6 +68,7 @@ module Arrow
         end
       end
 
+      # Deserializes an `IcebergSnapshot` from parsed Iceberg v2 JSON.
       def self.from_json_any(any : JSON::Any) : IcebergSnapshot
         summary = {} of String => String
         if raw_s = any["summary"]?.try(&.as_h?)
@@ -62,26 +89,67 @@ module Arrow
       end
     end
 
+    # Short alias for `IcebergSnapshot`.
     alias Snapshot = IcebergSnapshot
 
     # Apache Iceberg v2 root table metadata persisted to `metadata/v<N>.metadata.json`.
+    #
+    # ```
+    # meta = Arrow::Iceberg::IcebergTableMetadata.new(
+    #   table_uuid: UUID.random.to_s,
+    #   location: "warehouse/orders",
+    #   schemas: [iceberg_schema],
+    # )
+    # json = meta.to_json_string
+    # restored = Arrow::Iceberg::IcebergTableMetadata.from_json_string(json)
+    # ```
     class IcebergTableMetadata
+      # Iceberg table format version (always `2`).
       getter format_version : Int32
+
+      # Universally unique identifier (UUID) of the table.
       getter table_uuid : String
+
+      # Root storage location URI or path of the table.
       getter location : String
+
+      # Highest sequence number assigned to any committed snapshot.
       getter last_sequence_number : Int64
+
+      # Timestamp (in milliseconds since epoch) of the most recent metadata update.
       getter last_updated_ms : Int64
+
+      # Highest column field ID assigned across all schemas in this table.
       getter last_column_id : Int32
+
+      # All schema versions registered in the table.
       getter schemas : Array(IcebergSchema)
+
+      # Schema ID of the table's active schema.
       getter current_schema_id : Int32
+
+      # All partition specifications registered in the table.
       getter partition_specs : Array(IcebergPartitionSpec)
+
+      # Spec ID of the table's default partition specification.
       getter default_spec_id : Int32
+
+      # Highest partition field ID assigned across all partition specifications.
       getter last_partition_id : Int32
+
+      # Snapshot ID of the current `main` branch head, or `nil` if empty.
       getter current_snapshot_id : Int64?
+
+      # All retained snapshots in the table.
       getter snapshots : Array(IcebergSnapshot)
+
+      # Monotonic metadata file version number (`v<N>.metadata.json`).
       getter metadata_version : Int32
+
+      # Table-level string key-value properties.
       getter properties : Hash(String, String)
 
+      # Creates a new `IcebergTableMetadata` instance.
       def initialize(
         @table_uuid : String,
         @location : String,
@@ -103,22 +171,27 @@ module Arrow
         @last_partition_id = last_partition_id || (@partition_specs.max_of?(&.max_field_id) || 999)
       end
 
+      # Returns the active `IcebergSchema` matching `#current_schema_id` (falling back to the last schema).
       def current_schema : IcebergSchema
         schema_by_id(@current_schema_id) || @schemas.last
       end
 
+      # Looks up a registered `IcebergSchema` by its `id`, returning `nil` if not found.
       def schema_by_id(id : Int32) : IcebergSchema?
         @schemas.find { |s| s.schema_id == id }
       end
 
+      # Returns the default `IcebergPartitionSpec` matching `#default_spec_id` (falling back to the last spec).
       def default_partition_spec : IcebergPartitionSpec
         partition_spec_by_id(@default_spec_id) || @partition_specs.last
       end
 
+      # Looks up a registered `IcebergPartitionSpec` by its `id`, returning `nil` if not found.
       def partition_spec_by_id(id : Int32) : IcebergPartitionSpec?
         @partition_specs.find { |p| p.spec_id == id }
       end
 
+      # Returns the active `IcebergSnapshot` matching `#current_snapshot_id`, or `nil` if the table has no snapshots.
       def current_snapshot : IcebergSnapshot?
         if sid = @current_snapshot_id
           snapshot_by_id(sid)
@@ -127,6 +200,7 @@ module Arrow
         end
       end
 
+      # Looks up a retained `IcebergSnapshot` by its `id`, returning `nil` if not found.
       def snapshot_by_id(id : Int64) : IcebergSnapshot?
         @snapshots.find { |s| s.snapshot_id == id }
       end
@@ -138,6 +212,8 @@ module Arrow
         eligible.max_by { |s| {s.timestamp_ms, s.sequence_number} }
       end
 
+      # Serializes this metadata document to an Apache Iceberg v2 JSON string,
+      # including the spec-compliant `schema.name-mapping.default` entry.
       def to_json_string : String
         JSON.build do |json|
           json.object do
@@ -249,6 +325,8 @@ module Arrow
         end
       end
 
+      # Parses an Apache Iceberg v2 metadata JSON string into `IcebergTableMetadata`.
+      # Raises `Arrow::Error` if the format version is unsupported or JSON is malformed.
       def self.from_json_string(raw : String, metadata_version : Int32 = 1) : IcebergTableMetadata
         parsed = JSON.parse(raw)
         format_ver = parsed["format-version"]?.try(&.as_i?) || 2
@@ -297,6 +375,7 @@ module Arrow
       end
     end
 
+    # Short alias for `IcebergTableMetadata`.
     alias TableMetadata = IcebergTableMetadata
   end
 end

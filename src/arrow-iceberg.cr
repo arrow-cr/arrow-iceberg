@@ -15,6 +15,8 @@ require "./arrow/iceberg/pruning"
 require "./arrow/iceberg/table"
 require "./arrow/iceberg/rest_catalog"
 
+# Apache Arrow ecosystem for Crystal, including pure-Crystal Apache Iceberg v2
+# table format and OpenAPI REST Catalog support in `Arrow::Iceberg`.
 module Arrow
   # Pure-Crystal Apache Iceberg v2 table format and OpenAPI REST Catalog
   # implementation over `ObjectStore`, `Arrow::Parquet`, `Arrow::Avro`, and
@@ -49,6 +51,7 @@ module Arrow
   # batches.each(&.release)
   # ```
   module Iceberg
+    # Current semantic version of the `arrow-iceberg` shard.
     VERSION = "0.1.0"
   end
 end

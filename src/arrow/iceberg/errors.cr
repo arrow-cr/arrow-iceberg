@@ -9,10 +9,23 @@ module Arrow
 
     # Base exception raised by Apache Iceberg catalog clients, servers, and
     # optimistic concurrency control (OCC) commit paths.
+    #
+    # ```
+    # begin
+    #   client.load_table(["analytics"], "missing_table")
+    # rescue ex : Arrow::Iceberg::CatalogError
+    #   puts "#{ex.status_code} #{ex.error_type}: #{ex.message}"
+    # end
+    # ```
     class CatalogError < Error
+      # HTTP status code returned by the catalog server (or `nil` for local errors).
       getter status_code : Int32?
+
+      # Iceberg REST error type identifier (e.g., `"CommitFailedException"`), if provided.
       getter error_type : String?
 
+      # Creates a new `CatalogError` with `message`, optional HTTP `status_code`,
+      # Iceberg `error_type`, and underlying `cause`.
       def initialize(
         message : String,
         @status_code : Int32? = nil,

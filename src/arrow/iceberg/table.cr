@@ -14,18 +14,28 @@ require "./pruning"
 
 module Arrow
   module Iceberg
-    # Backwards-compatible aliases to shared `Arrow::Dataset` Parquet scan runtime.
+    # Cached Parquet file metadata entry reused across Iceberg table scans.
     alias CachedParquetMeta = Arrow::Dataset::CachedParquetMeta
+
+    # Thread-safe cache of parsed Parquet metadata shared across Iceberg scans.
     alias ParquetMetaCache = Arrow::Dataset::ParquetMetaCache
+
+    # :nodoc:
     alias ScanScratch = Arrow::Dataset::ScanScratch
+    # :nodoc:
     alias ParquetScratchPool = Arrow::Dataset::ParquetScratchPool
+    # :nodoc:
     alias FastParquetIO = Arrow::Dataset::FastParquetIO
     {% if flag?(:execution_context) %}
+      # :nodoc:
       alias ParallelScanContext = Arrow::Dataset::ParallelScanContext
     {% end %}
+    # :nodoc:
     alias EmptyBatchStream = Arrow::EmptyBatchStream
+    # :nodoc:
     alias DirectIcebergStream = Arrow::Dataset::DirectParquetStream
     {% if flag?(:execution_context) %}
+      # :nodoc:
       alias ParallelIcebergStream = Arrow::Dataset::ParallelParquetStream
     {% end %}
 
@@ -44,22 +54,46 @@ module Arrow
     class ScanPlan
       include Arrow::Dataset::ScanPlan
 
+      # Backing `::ObjectStore` used to read Parquet data and delete files.
       getter store : ::ObjectStore
+
+      # Root path of the Iceberg table in `#store`.
       getter table_path : String
+
+      # Snapshot ID targeted by this scan plan, or `nil` if the table has no snapshots.
       getter snapshot_id : Int64?
+
+      # Unprojected `Arrow::Schema` of the scanned snapshot.
       getter full_schema : Arrow::Schema
+
+      # Output `Arrow::Schema` produced by this scan plan (after applying `#projection`).
       getter schema : Arrow::Schema
+
+      # Surviving Parquet data files after partition and column-bounds pruning.
       getter active_files : Array(DataFile)
+
+      # Active delete files (position and equality deletes) applicable to the snapshot.
       getter delete_files : Array(DataFile)
+
+      # Number of data files skipped by partition or min/max bounds pruning.
       getter pruned_files : Int32
+
+      # Optional zero-based column projection indices into `#full_schema`.
       getter projection : Array(Int32)?
+
+      # Normalized predicates pushed down to Parquet row-group and batch filtering.
       getter predicates : Array(FilePredicate)
+
+      # Optional maximum row count to emit across the scan.
       getter limit : Int64?
+
+      # Optional `Arrow::Stats::ReadMetrics` collector attached to this scan plan.
       getter metrics : Arrow::Stats::ReadMetrics?
 
       @meta_cache : ParquetMetaCache?
       @bloom_cache : Arrow::Stats::BloomFilterCache?
 
+      # Creates a new `ScanPlan` over `active_files` and `delete_files`.
       def initialize(
         @store : ::ObjectStore,
         @table_path : String,
@@ -83,16 +117,30 @@ module Arrow
                   end
       end
 
+      # Returns `#predicates` typed as `Array(Arrow::Parquet::RowGroupPredicate)` for Parquet pushdown.
       def parquet_predicates : Array(Arrow::Parquet::RowGroupPredicate)
         @predicates
       end
 
+      # Returns the number of surviving data files scheduled for scanning.
       def file_count : Int32
         @active_files.size
       end
 
       # Opens a streaming `Arrow::BatchStream` executing this scan plan via
       # `Arrow::Dataset::ParquetScanPlan` (`DirectParquetStream` / `ParallelParquetStream`).
+      #
+      # ```
+      # stream = plan.open_stream(pool: pool)
+      # begin
+      #   while batch = stream.next_batch
+      #     puts batch.row_count
+      #     batch.release
+      #   end
+      # ensure
+      #   stream.close
+      # end
+      # ```
       def open_stream(
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         cancellation : Arrow::CancellationToken? = nil,
@@ -208,11 +256,22 @@ module Arrow
       include Arrow::Dataset::WritableTable
       include Arrow::Dataset::VersionedTable
 
+      # Backing `::ObjectStore` where table metadata, manifests, and Parquet files reside.
       getter store : ::ObjectStore
+
+      # Normalized root path of the table within `#store`.
       getter table_path : String
+
+      # Currently loaded `IcebergTableMetadata` snapshot of the table.
       getter metadata : IcebergTableMetadata
+
+      # Explicit snapshot ID this table view is pinned to for time-travel reads, or `nil`.
       getter pinned_snapshot_id : Int64?
+
+      # Explicit Unix epoch timestamp (ms) this table view is pinned to via `#as_of`, or `nil`.
       getter pinned_as_of_timestamp_ms : Int64?
+
+      # Shared `ParquetMetaCache` reused across scans and time-travel views of this table.
       getter parquet_meta_cache : ParquetMetaCache
 
       @snapshot_files_mutex : Sync::RWLock
@@ -222,6 +281,11 @@ module Arrow
 
       # Creates a new Apache Iceberg v2 table at `table_path` and commits
       # `metadata/v1.metadata.json` atomically via `put_if_absent`.
+      #
+      # ```
+      # spec = Arrow::Iceberg::IcebergPartitionSpec.identity(schema, ["region"])
+      # table = Arrow::Iceberg::IcebergTable.create(store, "warehouse/events", schema, partition_spec: spec)
+      # ```
       def self.create(
         store : ::ObjectStore,
         table_path : String,
@@ -257,6 +321,11 @@ module Arrow
 
       # Opens an existing Apache Iceberg v2 table at `table_path`, optionally
       # pinned to `snapshot_id` or `as_of_timestamp_ms` for time-travel reads.
+      #
+      # ```
+      # latest = Arrow::Iceberg::IcebergTable.open(store, "warehouse/events")
+      # pinned = Arrow::Iceberg::IcebergTable.open(store, "warehouse/events", snapshot_id: snap_id)
+      # ```
       def self.open(
         store : ::ObjectStore,
         table_path : String,
@@ -286,6 +355,12 @@ module Arrow
         new(store, clean_path, meta, resolved_sid, as_of_timestamp_ms)
       end
 
+      # Opens an existing Apache Iceberg v2 table at `table_path` in `store`,
+      # optionally pinned to `snapshot_id` or `as_of_timestamp_ms` for time-travel reads.
+      #
+      # ```
+      # table = Arrow::Iceberg::IcebergTable.new(store, "warehouse/orders")
+      # ```
       def initialize(
         @store : ::ObjectStore,
         table_path : String,
@@ -326,6 +401,12 @@ module Arrow
       end
 
       # Returns a time-travel view pinned to `snapshot_id`, sharing all table caches.
+      #
+      # ```
+      # historical = table.at_snapshot(first_snap_id)
+      # batches = historical.read_batches(pool: pool)
+      # batches.each(&.release)
+      # ```
       def at_snapshot(snapshot_id : Int64) : self
         IcebergTable.new(
           @store,
@@ -399,6 +480,8 @@ module Arrow
         @metadata.current_schema.to_arrow_schema
       end
 
+      # Returns the active `IcebergSchema` for the pinned snapshot (if time-traveling)
+      # or the table's current schema.
       def iceberg_schema : IcebergSchema
         if pinned?
           if snap = snapshot(@pinned_snapshot_id, @pinned_as_of_timestamp_ms)
@@ -410,10 +493,13 @@ module Arrow
         @metadata.current_schema
       end
 
+      # Returns all retained `IcebergSnapshot`s recorded in `#metadata`.
       def snapshots : Array(IcebergSnapshot)
         @metadata.snapshots
       end
 
+      # Resolves the `IcebergSnapshot` for an explicit `snapshot_id` or `as_of_timestamp_ms`,
+      # falling back to this table's pinned snapshot or the current head snapshot.
       def snapshot(
         snapshot_id : Int64? = nil,
         as_of_timestamp_ms : Int64? = nil,
@@ -702,6 +788,11 @@ module Arrow
       # Writes an Apache Iceberg v2 position-delete Parquet file (`file_path`, `pos`)
       # for the given `{data_file_path => [row_positions]}` mapping and commits a
       # delete manifest (`content = 1`) in a new snapshot.
+      #
+      # ```
+      # data_path = table.active_files.first.file_path
+      # table.write_position_deletes({data_path => [0_i64, 2_i64]}, pool: pool)
+      # ```
       def write_position_deletes(
         deletes : Hash(String, Array(Int64)),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -731,6 +822,13 @@ module Arrow
 
       # Evolves the table schema to `new_schema`, preserving existing column field IDs
       # and assigning new IDs to added columns, committing `v<N+1>.metadata.json` via OCC.
+      #
+      # ```
+      # new_schema = Arrow::Schema.new(table.schema.fields + [
+      #   Arrow::Field.new("notes", Arrow::DataType.utf8_view, nullable: true),
+      # ])
+      # table.evolve_schema(new_schema)
+      # ```
       def evolve_schema(
         new_schema : Arrow::Schema,
         max_retries : Int32 = 5,
@@ -820,6 +918,15 @@ module Arrow
       end
 
       # Builds a `ScanPlan` with file-level partition & min/max stats pruning applied.
+      #
+      # ```
+      # plan = table.plan_scan(
+      #   columns: ["id", "amount"],
+      #   predicates: [Arrow::Predicate.gt("amount", 10.0)],
+      #   limit: 100_i64,
+      # )
+      # puts plan.describe
+      # ```
       def plan_scan(
         projection : Array(Int32)? = nil,
         predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
@@ -885,6 +992,8 @@ module Arrow
         end
       end
 
+      # Builds a `ScanPlan` from any `Enumerable(Arrow::Predicate)` with file-level
+      # partition and min/max stats pruning applied.
       def plan_scan(
         projection : Array(Int32)? = nil,
         *,

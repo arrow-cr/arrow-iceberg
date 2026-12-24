@@ -19,15 +19,33 @@ module Arrow
     # Computes per-column Iceberg `lower_bounds`, `upper_bounds`, `null_value_counts`,
     # and `record_count` across columnar `Arrow::RecordBatch`es by delegating to
     # `Arrow::Stats::Collector` and formatting bounds for Iceberg `BoundsCodec`.
+    #
+    # ```
+    # stats = Arrow::Iceberg::StatsCollector.collect([batch], iceberg_schema)
+    # stats.record_count      # => 2_i64
+    # stats.lower_bounds      # => {1 => "1", 2 => "10.0"}
+    # stats.upper_bounds      # => {1 => "2", 2 => "50.0"}
+    # stats.null_value_counts # => {1 => 0_i64, 2 => 0_i64}
+    # ```
     module StatsCollector
       extend self
 
+      # Aggregated row count and per-field Iceberg column statistics collected
+      # across one or more `Arrow::RecordBatch`es.
       struct CollectedStats
+        # Total number of rows across the inspected batches.
         getter record_count : Int64
+
+        # Per-field-ID string-formatted minimum values.
         getter lower_bounds : Hash(Int32, String)
+
+        # Per-field-ID string-formatted maximum values.
         getter upper_bounds : Hash(Int32, String)
+
+        # Per-field-ID count of null values.
         getter null_value_counts : Hash(Int32, Int64)
 
+        # Creates a new `CollectedStats` result.
         def initialize(
           @record_count : Int64,
           @lower_bounds : Hash(Int32, String),
@@ -37,6 +55,8 @@ module Arrow
         end
       end
 
+      # Collects row counts, per-field lower/upper bounds, and null counts across
+      # `batches` mapped to Iceberg field IDs from `schema`.
       def collect(batches : Array(Arrow::RecordBatch), schema : IcebergSchema) : CollectedStats
         arrow_schema = schema.to_arrow_schema
         table_stats = Arrow::Stats::Collector.collect(arrow_schema, batches)

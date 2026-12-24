@@ -16,11 +16,19 @@ require "./table"
 module Arrow
   module Iceberg
     # Apache Iceberg REST Catalog namespace encoding utilities (ASCII Unit Separator `\x1F`).
+    #
+    # ```
+    # encoded = Arrow::Iceberg::RestEncoding.encode_namespace(["prod", "analytics"])
+    # Arrow::Iceberg::RestEncoding.decode_namespace(encoded) # => ["prod", "analytics"]
+    # ```
     module RestEncoding
       extend self
 
+      # ASCII Unit Separator (`\u001F`) used to join multi-level Iceberg REST namespaces.
       NAMESPACE_SEPARATOR = "\u001F"
 
+      # Normalizes a namespace given as an `Array(String)` or separator-delimited `String`
+      # into a non-empty `Array(String)`. Raises `ArgumentError` if empty.
       def normalize_namespace(ns : Array(String) | String) : Array(String)
         if ns.is_a?(Array(String))
           raise ArgumentError.new("Iceberg namespace cannot be empty") if ns.empty?
@@ -35,11 +43,13 @@ module Arrow
         end
       end
 
+      # URL-encodes a multi-level namespace for use in REST path segments and query parameters.
       def encode_namespace(ns : Array(String) | String) : String
         parts = normalize_namespace(ns)
         URI.encode_path_segment(parts.join(NAMESPACE_SEPARATOR))
       end
 
+      # Decodes a URL-encoded REST namespace string back into its component parts.
       def decode_namespace(encoded : String) : Array(String)
         decoded = URI.decode(encoded)
         decoded.split(NAMESPACE_SEPARATOR)
@@ -47,25 +57,41 @@ module Arrow
     end
 
     # Server configuration returned by `GET /v1/config`.
+    #
+    # ```
+    # cfg = Arrow::Iceberg::CatalogConfig.new(
+    #   defaults: {"warehouse" => "s3://bucket/wh"},
+    #   overrides: {"prefix" => "prod"},
+    # )
+    # cfg.prefix    # => "prod"
+    # cfg.warehouse # => "s3://bucket/wh"
+    # ```
     struct CatalogConfig
+      # Default client configuration properties supplied by the REST catalog server.
       getter defaults : Hash(String, String)
+
+      # Server-enforced configuration overrides that take precedence over `#defaults`.
       getter overrides : Hash(String, String)
 
+      # Creates a new `CatalogConfig` with optional `defaults` and `overrides` maps.
       def initialize(
         @defaults : Hash(String, String) = {} of String => String,
         @overrides : Hash(String, String) = {} of String => String,
       )
       end
 
+      # Returns the normalized catalog path prefix (stripped of leading/trailing `/`), or `nil`.
       def prefix : String?
         raw = @overrides["prefix"]? || @defaults["prefix"]?
         raw && !raw.empty? ? raw.strip('/') : nil
       end
 
+      # Returns the configured warehouse URI from `#overrides` or `#defaults`, or `nil`.
       def warehouse : String?
         @overrides["warehouse"]? || @defaults["warehouse"]?
       end
 
+      # Deserializes a `CatalogConfig` from a parsed `GET /v1/config` JSON payload.
       def self.from_json_any(any : JSON::Any) : CatalogConfig
         defs = {} of String => String
         if d = any["defaults"]?.try(&.as_h?)
@@ -80,14 +106,27 @@ module Arrow
     end
 
     # OAuth2 Bearer token returned by `POST /v1/oauth/tokens`.
+    #
+    # ```
+    # token = Arrow::Iceberg::OAuthToken.new("eyJ...", expires_at: Time.utc + 1.hour)
+    # token.expired? # => false
+    # ```
     class OAuthToken
+      # Raw OAuth2 access token string sent in the `Authorization: Bearer` header.
       getter access_token : String
+
+      # OAuth2 token type (typically `"bearer"`).
       getter token_type : String
+
+      # UTC expiration timestamp of this token, or `nil` if non-expiring.
       getter expires_at : Time?
+
+      # Optional OAuth2 scope granted to this token.
       getter scope : String?
 
       def_equals @access_token, @token_type, @expires_at, @scope
 
+      # Creates a new `OAuthToken`.
       def initialize(
         @access_token : String,
         @token_type : String = "bearer",
@@ -96,6 +135,7 @@ module Arrow
       )
       end
 
+      # Returns `true` if the token has expired or will expire within `leeway`.
       def expired?(leeway : Time::Span = 30.seconds) : Bool
         if exp = @expires_at
           Time.utc >= (exp - leeway)
@@ -106,13 +146,24 @@ module Arrow
     end
 
     # Fully qualified Iceberg REST table identifier (`namespace` + `name`).
+    #
+    # ```
+    # ident = Arrow::Iceberg::TableIdentifier.new(["analytics"], "orders")
+    # ident.namespace # => ["analytics"]
+    # ident.name      # => "orders"
+    # ```
     struct TableIdentifier
+      # Multi-level namespace path containing the table.
       getter namespace : Array(String)
+
+      # Unqualified table name.
       getter name : String
 
+      # Creates a new `TableIdentifier` for `namespace` and `name`.
       def initialize(@namespace : Array(String), @name : String)
       end
 
+      # Serializes this identifier to Iceberg REST JSON format.
       def to_json(json : JSON::Builder) : Nil
         json.object do
           json.field "namespace" do
@@ -122,29 +173,57 @@ module Arrow
         end
       end
 
+      # Deserializes a `TableIdentifier` from parsed Iceberg REST JSON.
       def self.from_json_any(any : JSON::Any) : TableIdentifier
         ns = any["namespace"].as_a.map(&.as_s)
         name = any["name"].as_s
         new(ns, name)
       end
 
+      # Returns `true` if `other` refers to the same `#namespace` and `#name`.
       def ==(other : TableIdentifier) : Bool
         @namespace == other.namespace && @name == other.name
       end
     end
 
     # Optimistic concurrency control requirement sent in `POST /v1/namespaces/{ns}/tables/{table}`.
+    #
+    # ```
+    # reqs = [
+    #   Arrow::Iceberg::TableRequirement.assert_table_uuid(meta.table_uuid),
+    #   Arrow::Iceberg::TableRequirement.assert_ref_snapshot_id("main", meta.current_snapshot_id),
+    # ]
+    # ```
     struct TableRequirement
+      # Requirement discriminator string (e.g., `"assert-table-uuid"`, `"assert-ref-snapshot-id"`).
       getter type : String
+
+      # Expected table UUID for `"assert-table-uuid"`.
       getter uuid : String?
+
+      # Snapshot reference name (e.g., `"main"`) for `"assert-ref-snapshot-id"`.
       getter ref : String?
+
+      # Expected snapshot ID for `"assert-ref-snapshot-id"`, or `nil` when asserting no snapshot exists.
       getter snapshot_id : Int64?
+
+      # Expected highest assigned field ID for `"assert-last-assigned-field-id"`.
       getter last_assigned_field_id : Int32?
+
+      # Expected active schema ID for `"assert-current-schema-id"`.
       getter current_schema_id : Int32?
+
+      # Expected highest assigned partition field ID for `"assert-last-assigned-partition-id"`.
       getter last_assigned_partition_id : Int32?
+
+      # Expected default partition spec ID for `"assert-default-spec-id"`.
       getter default_spec_id : Int32?
+
+      # Returns `true` if `snapshot-id` was explicitly present (including JSON `null`).
       getter? has_snapshot_id : Bool
 
+      # Creates a new `TableRequirement`. Prefer the typed factory methods such as
+      # `.assert_table_uuid` and `.assert_ref_snapshot_id`.
       def initialize(
         @type : String,
         @uuid : String? = nil,
@@ -158,34 +237,42 @@ module Arrow
       )
       end
 
+      # Builds an `"assert-create"` requirement asserting that the table does not yet exist.
       def self.assert_create : TableRequirement
         new("assert-create")
       end
 
+      # Builds an `"assert-table-uuid"` requirement asserting the table's UUID matches `uuid`.
       def self.assert_table_uuid(uuid : String) : TableRequirement
         new("assert-table-uuid", uuid: uuid)
       end
 
+      # Builds an `"assert-ref-snapshot-id"` requirement asserting branch/tag `ref` points to `snapshot_id`.
       def self.assert_ref_snapshot_id(ref : String, snapshot_id : Int64?) : TableRequirement
         new("assert-ref-snapshot-id", ref: ref, snapshot_id: snapshot_id, has_snapshot_id: true)
       end
 
+      # Builds an `"assert-current-schema-id"` requirement asserting the active schema ID equals `schema_id`.
       def self.assert_current_schema_id(schema_id : Int32) : TableRequirement
         new("assert-current-schema-id", current_schema_id: schema_id)
       end
 
+      # Builds an `"assert-last-assigned-field-id"` requirement asserting the last column ID equals `field_id`.
       def self.assert_last_assigned_field_id(field_id : Int32) : TableRequirement
         new("assert-last-assigned-field-id", last_assigned_field_id: field_id)
       end
 
+      # Builds an `"assert-default-spec-id"` requirement asserting the default partition spec ID equals `spec_id`.
       def self.assert_default_spec_id(spec_id : Int32) : TableRequirement
         new("assert-default-spec-id", default_spec_id: spec_id)
       end
 
+      # Builds an `"assert-last-assigned-partition-id"` requirement asserting the last partition field ID equals `partition_id`.
       def self.assert_last_assigned_partition_id(partition_id : Int32) : TableRequirement
         new("assert-last-assigned-partition-id", last_assigned_partition_id: partition_id)
       end
 
+      # Serializes this requirement to Iceberg REST JSON format.
       def to_json(json : JSON::Builder) : Nil
         json.object do
           json.field "type", @type
@@ -217,6 +304,7 @@ module Arrow
         end
       end
 
+      # Deserializes a `TableRequirement` from parsed Iceberg REST JSON.
       def self.from_json_any(any : JSON::Any) : TableRequirement
         t = any["type"].as_s
         has_sid = any.as_h.has_key?("snapshot-id")
@@ -236,23 +324,61 @@ module Arrow
     end
 
     # Metadata mutation sent in `POST /v1/namespaces/{ns}/tables/{table}`.
+    #
+    # ```
+    # updates = [
+    #   Arrow::Iceberg::TableUpdate.set_properties({"owner" => "data-eng"}),
+    #   Arrow::Iceberg::TableUpdate.remove_properties(["deprecated-key"]),
+    # ]
+    # ```
     struct TableUpdate
+      # Action discriminator string (e.g., `"add-snapshot"`, `"set-properties"`).
       getter action : String
+
+      # Schema payload for `"add-schema"`.
       getter schema : IcebergSchema?
+
+      # Highest column field ID for `"add-schema"`.
       getter last_column_id : Int32?
+
+      # Target schema ID for `"set-current-schema"` (`-1` selects the last added schema).
       getter schema_id : Int32?
+
+      # Partition specification payload for `"add-spec"`.
       getter spec : IcebergPartitionSpec?
+
+      # Target partition spec ID for `"set-default-spec"` (`-1` selects the last added spec).
       getter spec_id : Int32?
+
+      # Snapshot payload for `"add-snapshot"`.
       getter snapshot : IcebergSnapshot?
+
+      # Branch or tag name (e.g., `"main"`) for `"set-snapshot-ref"`.
       getter ref_name : String?
+
+      # Reference type (`"branch"` or `"tag"`) for `"set-snapshot-ref"`.
       getter ref_type : String?
+
+      # Target snapshot ID for `"set-snapshot-ref"`.
       getter snapshot_id : Int64?
+
+      # Property key-value pairs to add or overwrite for `"set-properties"`.
       getter updates : Hash(String, String)?
+
+      # Property keys to delete for `"remove-properties"`.
       getter removals : Array(String)?
+
+      # New table storage location URI for `"set-location"`.
       getter location : String?
+
+      # New table UUID for `"assign-uuid"`.
       getter uuid : String?
+
+      # Target format version for `"upgrade-format-version"`.
       getter format_version : Int32?
 
+      # Creates a new `TableUpdate`. Prefer the typed factory methods such as
+      # `.add_snapshot`, `.set_snapshot_ref`, and `.set_properties`.
       def initialize(
         @action : String,
         @schema : IcebergSchema? = nil,
@@ -272,50 +398,62 @@ module Arrow
       )
       end
 
+      # Builds an `"add-schema"` update registering `schema` (with optional `last_column_id`).
       def self.add_schema(schema : IcebergSchema, last_column_id : Int32? = nil) : TableUpdate
         new("add-schema", schema: schema, last_column_id: last_column_id || schema.max_field_id)
       end
 
+      # Builds a `"set-current-schema"` update switching the active schema to `schema_id`.
       def self.set_current_schema(schema_id : Int32) : TableUpdate
         new("set-current-schema", schema_id: schema_id)
       end
 
+      # Builds an `"add-spec"` update registering a new `IcebergPartitionSpec`.
       def self.add_spec(spec : IcebergPartitionSpec) : TableUpdate
         new("add-spec", spec: spec)
       end
 
+      # Builds a `"set-default-spec"` update switching the default partition spec to `spec_id`.
       def self.set_default_spec(spec_id : Int32) : TableUpdate
         new("set-default-spec", spec_id: spec_id)
       end
 
+      # Builds an `"add-snapshot"` update appending `snapshot` to table metadata.
       def self.add_snapshot(snapshot : IcebergSnapshot) : TableUpdate
         new("add-snapshot", snapshot: snapshot)
       end
 
+      # Builds a `"set-snapshot-ref"` update pointing `ref_name` (`"branch"` or `"tag"`) to `snapshot_id`.
       def self.set_snapshot_ref(ref_name : String, snapshot_id : Int64, ref_type : String = "branch") : TableUpdate
         new("set-snapshot-ref", ref_name: ref_name, ref_type: ref_type, snapshot_id: snapshot_id)
       end
 
+      # Builds a `"set-properties"` update setting or updating table properties.
       def self.set_properties(updates : Hash(String, String)) : TableUpdate
         new("set-properties", updates: updates)
       end
 
+      # Builds a `"remove-properties"` update removing table properties by key.
       def self.remove_properties(removals : Array(String)) : TableUpdate
         new("remove-properties", removals: removals)
       end
 
+      # Builds a `"set-location"` update changing the table's root storage `location`.
       def self.set_location(location : String) : TableUpdate
         new("set-location", location: location)
       end
 
+      # Builds an `"assign-uuid"` update assigning `uuid` to the table.
       def self.assign_uuid(uuid : String) : TableUpdate
         new("assign-uuid", uuid: uuid)
       end
 
+      # Builds an `"upgrade-format-version"` update setting the table format version.
       def self.upgrade_format_version(format_version : Int32) : TableUpdate
         new("upgrade-format-version", format_version: format_version)
       end
 
+      # Serializes this metadata update to Iceberg REST JSON format.
       def to_json(json : JSON::Builder) : Nil
         json.object do
           json.field "action", @action
@@ -368,6 +506,7 @@ module Arrow
         end
       end
 
+      # Deserializes a `TableUpdate` from parsed Iceberg REST JSON.
       def self.from_json_any(any : JSON::Any) : TableUpdate
         action = any["action"].as_s
         schema = any["schema"]?.try { |s| IcebergSchema.from_json_any(s) }
@@ -403,11 +542,23 @@ module Arrow
     end
 
     # Response envelope for create/load/commit table operations.
+    #
+    # ```
+    # resp = client.load_table(["analytics"], "orders")
+    # resp.metadata_location # => "mem://warehouse/analytics/orders/metadata/v1.metadata.json"
+    # resp.metadata.table_uuid
+    # ```
     struct LoadTableResponse
+      # Storage URI or path of the table's current metadata JSON file.
       getter metadata_location : String
+
+      # Parsed `IcebergTableMetadata` document returned by the catalog.
       getter metadata : IcebergTableMetadata
+
+      # Per-table configuration properties returned alongside metadata.
       getter config : Hash(String, String)
 
+      # Creates a new `LoadTableResponse`.
       def initialize(
         @metadata_location : String,
         @metadata : IcebergTableMetadata,
@@ -415,6 +566,7 @@ module Arrow
       )
       end
 
+      # Deserializes a `LoadTableResponse` from parsed Iceberg REST JSON.
       def self.from_json_any(any : JSON::Any) : LoadTableResponse
         meta_loc = any["metadata-location"]?.try(&.as_s?) || ""
         meta_ver = IcebergTable.extract_metadata_version(meta_loc)
@@ -454,12 +606,25 @@ module Arrow
     class RestClient
       include Arrow::Dataset::Catalog
 
+      # Base HTTP(S) URL of the Iceberg REST catalog server (without trailing slash).
       getter base_url : String
+
+      # Warehouse identifier or URI passed to `GET /v1/config` or overridden by the server.
       getter warehouse : String?
+
+      # Catalog routing prefix inserted after `/v1/` (e.g., `"prod"`), if configured.
       getter prefix : String?
+
+      # Most recently fetched `CatalogConfig`, or `nil` if `#config` has not been called.
       getter catalog_config : CatalogConfig?
+
+      # Registry resolving URI-based table locations (e.g., `s3://`, `mem://`) to `::ObjectStore` instances.
       getter object_stores : ::ObjectStore::ObjectStoreRegistry
+
+      # Fallback `::ObjectStore` used when a table location has no URI scheme.
       getter default_store : ::ObjectStore?
+
+      # HTTP connect and read timeout applied to catalog requests.
       getter timeout : Time::Span
 
       @uri : URI
@@ -471,6 +636,12 @@ module Arrow
       @extra_headers : Hash(String, String)
       @oauth_token = Atomic(OAuthToken?).new(nil)
 
+      # Creates a new `RestClient` targeting `base_url`.
+      #
+      # When `auto_fetch_config` is `true` (default), immediately invokes `#config`
+      # (`GET /v1/config`) to discover any server-configured `#prefix` and `#warehouse`.
+      # Accepts either a static Bearer `token` or OAuth2 `client_credentials`
+      # (`oauth_credential: "id:secret"` or `client_id:` / `client_secret:`).
       def initialize(
         base_url : String,
         @warehouse : String? = nil,
@@ -576,6 +747,7 @@ module Arrow
         cfg
       end
 
+      # Alias for `#config` that discovers catalog prefix and warehouse overrides via `GET /v1/config`.
       def fetch_config : CatalogConfig
         config
       end
@@ -732,6 +904,16 @@ module Arrow
       # Atomically commits requirements & metadata updates to a table
       # (`POST /v1/[{prefix}/]namespaces/{ns}/tables/{table}`).
       # Raises `ConflictError` on HTTP 409 Conflict.
+      #
+      # ```
+      # loaded = client.load_table(["analytics"], "orders")
+      # client.commit_table(
+      #   ["analytics"],
+      #   "orders",
+      #   requirements: [Arrow::Iceberg::TableRequirement.assert_table_uuid(loaded.metadata.table_uuid)],
+      #   updates: [Arrow::Iceberg::TableUpdate.set_properties({"owner" => "data-eng"})],
+      # )
+      # ```
       def commit_table(
         namespace : Array(String) | String,
         name : String,
@@ -758,6 +940,11 @@ module Arrow
       # the table's `ObjectStore` and atomically commits the new snapshot via REST OCC
       # (`assert-table-uuid` + `assert-ref-snapshot-id` + `add-snapshot` + `set-snapshot-ref`)
       # with `Arrow::Dataset::OCC.retry` backoff on transient 409 conflicts.
+      #
+      # ```
+      # resp = client.append_batches(["analytics"], "orders", [batch], pool: pool)
+      # puts resp.metadata.current_snapshot_id
+      # ```
       def append_batches(
         namespace : Array(String) | String,
         name : String,
@@ -1017,9 +1204,16 @@ module Arrow
         end
       end
 
+      # Backing `::ObjectStore` where table metadata files are committed.
       getter store : ::ObjectStore
+
+      # Root warehouse URI advertised in `GET /v1/config` and used for default table locations.
       getter warehouse_uri : String
+
+      # Normalized path prefix inside `#store` corresponding to `#warehouse_uri`.
       getter warehouse_prefix : String
+
+      # Optional catalog routing prefix advertised in `GET /v1/config` overrides (e.g., `"prod"`).
       getter prefix : String?
 
       @mutex = Sync::RWLock.new
@@ -1029,6 +1223,9 @@ module Arrow
       @oauth_tokens = {} of String => IssuedToken
       @token_ttl : Time::Span
 
+      # Creates a new `RestServer` `HTTP::Handler` backed by `store`.
+      # Pass `oauth_clients` (`{client_id => client_secret}`) to enable OAuth2
+      # `client_credentials` authentication at `POST /v1/oauth/tokens`.
       def initialize(
         @store : ::ObjectStore,
         warehouse_uri : String = "mem://warehouse",
@@ -1048,6 +1245,7 @@ module Arrow
         @oauth_clients = oauth_clients.dup
       end
 
+      # Returns `true` if OAuth2 client authentication is enabled on this server.
       def oauth_enabled? : Bool
         !@oauth_clients.empty?
       end
@@ -1057,6 +1255,7 @@ module Arrow
         @mutex.write { @oauth_tokens.clear }
       end
 
+      # Handles an incoming Apache Iceberg REST Catalog HTTP request (`HTTP::Handler#call`).
       def call(context : HTTP::Server::Context) : Nil
         req = context.request
         method = req.method

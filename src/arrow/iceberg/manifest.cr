@@ -7,6 +7,11 @@ module Arrow
   module Iceberg
     # Apache Iceberg v2 Appendix D single-value binary serialization for column
     # lower/upper bounds stored inside Avro manifest files, plus Avro OCF magic detection.
+    #
+    # ```
+    # encoded = Arrow::Iceberg::BoundsCodec.encode_bound("42", "long").not_nil!
+    # Arrow::Iceberg::BoundsCodec.decode_bound(encoded, "long") # => "42"
+    # ```
     module BoundsCodec
       extend self
 
@@ -19,6 +24,8 @@ module Arrow
           data[3] == Arrow::Avro::OCF_MAGIC[3]
       end
 
+      # Encodes a string-formatted bound `value_str` into Iceberg Appendix D little-endian
+      # binary bytes for the given `iceberg_type`, or `nil` if unparseable/unsupported.
       def encode_bound(value_str : String, iceberg_type : String) : Bytes?
         case iceberg_type.downcase
         when "boolean"
@@ -51,6 +58,8 @@ module Arrow
         end
       end
 
+      # Decodes Iceberg Appendix D binary `bytes` for `iceberg_type` into a canonical
+      # string representation, or `nil` if truncated or unsupported.
       def decode_bound(bytes : Bytes, iceberg_type : String) : String?
         case iceberg_type.downcase
         when "boolean"
@@ -250,22 +259,59 @@ module Arrow
     end
 
     # Iceberg v2 data or delete file descriptor with partition tuple and per-column min/max bounds.
+    #
+    # ```
+    # df = Arrow::Iceberg::DataFile.new(
+    #   file_path: "data/part-0001.parquet",
+    #   record_count: 1_000_i64,
+    #   file_size_in_bytes: 32_768_i64,
+    #   partition: {"region" => "us"},
+    #   lower_bounds: {1 => "1"},
+    #   upper_bounds: {1 => "1000"},
+    # )
+    # df.data? # => true
+    # ```
     class DataFile
-      CONTENT_DATA             = 0
+      # Content code for standard data files (`0`).
+      CONTENT_DATA = 0
+
+      # Content code for Iceberg v2 position-delete files (`1`).
       CONTENT_POSITION_DELETES = 1
+
+      # Content code for Iceberg v2 equality-delete files (`2`).
       CONTENT_EQUALITY_DELETES = 2
 
+      # Path of the data or delete file (relative to the table root or fully qualified).
       getter file_path : String
+
+      # Storage file format (e.g., `"PARQUET"`).
       getter file_format : String
+
+      # Partition field name-to-string-value tuple for this file.
       getter partition : Hash(String, String)
+
+      # Number of rows stored in this file.
       getter record_count : Int64
+
+      # Total size of the file in bytes.
       getter file_size_in_bytes : Int64
+
+      # Per-field-ID minimum column values formatted as canonical strings.
       getter lower_bounds : Hash(Int32, String)
+
+      # Per-field-ID maximum column values formatted as canonical strings.
       getter upper_bounds : Hash(Int32, String)
+
+      # Per-field-ID count of null values in this file.
       getter null_value_counts : Hash(Int32, Int64)
+
+      # Iceberg content type (`CONTENT_DATA`, `CONTENT_POSITION_DELETES`, or `CONTENT_EQUALITY_DELETES`).
       getter content : Int32
+
+      # Field IDs used for equality-delete matching (empty for data and position-delete files).
       getter equality_ids : Array(Int32)
 
+      # Creates a new `DataFile` descriptor.
       def initialize(
         @file_path : String,
         @record_count : Int64,
@@ -280,18 +326,22 @@ module Arrow
       )
       end
 
+      # Returns `true` if this file is a data file (`content == CONTENT_DATA`).
       def data? : Bool
         @content == CONTENT_DATA
       end
 
+      # Returns `true` if this file is a position-delete file (`content == CONTENT_POSITION_DELETES`).
       def position_deletes? : Bool
         @content == CONTENT_POSITION_DELETES
       end
 
+      # Returns `true` if this file is an equality-delete file (`content == CONTENT_EQUALITY_DELETES`).
       def equality_deletes? : Bool
         @content == CONTENT_EQUALITY_DELETES
       end
 
+      # Serializes this data file descriptor to JSON format.
       def to_json(json : JSON::Builder) : Nil
         json.object do
           json.field "content", @content
@@ -329,6 +379,7 @@ module Arrow
         end
       end
 
+      # Deserializes a `DataFile` from parsed JSON.
       def self.from_json_any(any : JSON::Any) : DataFile
         partition = {} of String => String
         if raw_p = any["partition"]?.try(&.as_h?)
@@ -386,18 +437,40 @@ module Arrow
 
     # Status of a `ManifestEntry` per Apache Iceberg v2 specification.
     enum ManifestEntryStatus : Int32
+      # File carried over unchanged from an earlier snapshot.
       Existing = 0
-      Added    = 1
-      Deleted  = 2
+
+      # File added by the entry's snapshot.
+      Added = 1
+
+      # File logically removed in the entry's snapshot.
+      Deleted = 2
     end
 
     # Single entry inside an Iceberg manifest file.
+    #
+    # ```
+    # entry = Arrow::Iceberg::ManifestEntry.new(
+    #   status: Arrow::Iceberg::ManifestEntryStatus::Added,
+    #   snapshot_id: 1_i64,
+    #   data_file: data_file,
+    #   sequence_number: 1_i64,
+    # )
+    # ```
     class ManifestEntry
+      # Lifecycle status of the file in this manifest (`Existing`, `Added`, or `Deleted`).
       getter status : ManifestEntryStatus
+
+      # Snapshot ID in which this manifest entry was recorded.
       getter snapshot_id : Int64
+
+      # Table sequence number associated with the data file.
       getter sequence_number : Int64
+
+      # Underlying data or delete file descriptor.
       getter data_file : DataFile
 
+      # Creates a new `ManifestEntry`.
       def initialize(
         @status : ManifestEntryStatus,
         @snapshot_id : Int64,
@@ -406,6 +479,7 @@ module Arrow
       )
       end
 
+      # Serializes this manifest entry to JSON format.
       def to_json(json : JSON::Builder) : Nil
         json.object do
           json.field "status", @status.value
@@ -417,6 +491,7 @@ module Arrow
         end
       end
 
+      # Deserializes a `ManifestEntry` from parsed JSON.
       def self.from_json_any(any : JSON::Any) : ManifestEntry
         status_int = any["status"].as_i
         status = ManifestEntryStatus.from_value(status_int)
@@ -434,28 +509,71 @@ module Arrow
     # Manifest file descriptor (serialized into a `ManifestList`) and its Avro OCF
     # entries document (stored at `metadata/snap-<id>-m<n>.avro`), reusing `Arrow::Avro`.
     # Also retains JSON parsing support for backward compatibility.
+    #
+    # ```
+    # mf, avro_bytes = Arrow::Iceberg::ManifestFile.build_avro(
+    #   manifest_path: "metadata/snap-1-m0.avro",
+    #   iceberg_schema: ischema,
+    #   partition_spec: spec,
+    #   sequence_number: 1_i64,
+    #   snapshot_id: 1_i64,
+    #   entries: [entry],
+    # )
+    # entries = Arrow::Iceberg::ManifestFile.parse_entries(avro_bytes, ischema)
+    # ```
     class ManifestFile
-      CONTENT_DATA    = 0
+      # Manifest content code for data manifests (`0`).
+      CONTENT_DATA = 0
+
+      # Manifest content code for delete manifests (`1`).
       CONTENT_DELETES = 1
 
       @@avro_schema_lock = Sync::RWLock.new
       @@avro_schema_cache = Hash(String, Arrow::Avro::Schema).new
 
+      # Path of the manifest file relative to the table root (or full URI).
       getter manifest_path : String
+
+      # Byte length of the serialized manifest file.
       getter manifest_length : Int64
+
+      # Partition specification ID used to write entries in this manifest.
       getter partition_spec_id : Int32
+
+      # Manifest content type (`CONTENT_DATA` or `CONTENT_DELETES`).
       getter content : Int32
+
+      # Sequence number of the snapshot that added this manifest.
       getter sequence_number : Int64
+
+      # Minimum sequence number across entries contained in this manifest.
       getter min_sequence_number : Int64
+
+      # Snapshot ID that created this manifest file.
       getter added_snapshot_id : Int64
+
+      # Count of entries with `ManifestEntryStatus::Added`.
       getter added_files_count : Int32
+
+      # Count of entries with `ManifestEntryStatus::Existing`.
       getter existing_files_count : Int32
+
+      # Count of entries with `ManifestEntryStatus::Deleted`.
       getter deleted_files_count : Int32
+
+      # Total rows across entries with `ManifestEntryStatus::Added`.
       getter added_rows_count : Int64
+
+      # Total rows across entries with `ManifestEntryStatus::Existing`.
       getter existing_rows_count : Int64
+
+      # Total rows across entries with `ManifestEntryStatus::Deleted`.
       getter deleted_rows_count : Int64
+
+      # In-memory manifest entries when built directly (empty when loaded from a manifest list).
       getter entries : Array(ManifestEntry)
 
+      # Creates a new `ManifestFile` descriptor.
       def initialize(
         @manifest_path : String,
         @manifest_length : Int64,
@@ -475,10 +593,12 @@ module Arrow
         @min_sequence_number = min_sequence_number || @sequence_number
       end
 
+      # Returns `true` if this manifest tracks delete files (`content == CONTENT_DELETES`).
       def deletes? : Bool
         @content == CONTENT_DELETES
       end
 
+      # Builds a legacy JSON-encoded manifest document and its `ManifestFile` summary descriptor.
       def self.build(
         manifest_path : String,
         partition_spec_id : Int32,
@@ -614,6 +734,7 @@ module Arrow
         entries
       end
 
+      # Parses manifest entries from a legacy JSON manifest string.
       def self.parse_entries_json(raw : String) : Array(ManifestEntry)
         parsed = JSON.parse(raw)
         raw_entries = parsed["entries"]?.try(&.as_a?) || raise Arrow::Error.new("Invalid Iceberg manifest JSON: missing 'entries'")
@@ -622,6 +743,7 @@ module Arrow
         raise Arrow::Error.new("Failed to parse Iceberg manifest JSON: #{ex.message}")
       end
 
+      # Serializes this manifest descriptor to JSON format.
       def to_json(json : JSON::Builder) : Nil
         json.object do
           json.field "manifest-path", @manifest_path
@@ -639,6 +761,7 @@ module Arrow
         end
       end
 
+      # Deserializes a `ManifestFile` descriptor from parsed JSON.
       def self.from_json_any(any : JSON::Any) : ManifestFile
         new(
           manifest_path: any["manifest-path"].as_s,
@@ -1249,18 +1372,30 @@ module Arrow
 
     # Snapshot manifest list stored as Apache Iceberg v2 Avro OCF at
     # `metadata/snap-<id>-manifest-list.avro` (via `Arrow::Avro`, with JSON read fallback).
+    #
+    # ```
+    # mlist = Arrow::Iceberg::ManifestList.new([manifest_file])
+    # avro = mlist.to_avro_ocf(snapshot_id: 1_i64, sequence_number: 1_i64)
+    # parsed = Arrow::Iceberg::ManifestList.parse(avro)
+    # parsed.manifests.size # => 1
+    # ```
     class ManifestList
+      # Apache Iceberg v2 Avro JSON schema definition for manifest list records.
       MANIFEST_LIST_AVRO_SCHEMA = <<-JSON
       {"type":"record","name":"manifest_file","fields":[{"name":"manifest_path","type":"string","field-id":500},{"name":"manifest_length","type":"long","field-id":501},{"name":"partition_spec_id","type":"int","field-id":502},{"name":"content","type":"int","field-id":517},{"name":"sequence_number","type":"long","field-id":515},{"name":"min_sequence_number","type":"long","field-id":516},{"name":"added_snapshot_id","type":"long","field-id":503},{"name":"added_files_count","type":"int","field-id":504},{"name":"existing_files_count","type":"int","field-id":505},{"name":"deleted_files_count","type":"int","field-id":506},{"name":"added_rows_count","type":"long","field-id":512},{"name":"existing_rows_count","type":"long","field-id":513},{"name":"deleted_rows_count","type":"long","field-id":514},{"name":"partitions","type":["null",{"type":"array","items":{"type":"record","name":"r508","fields":[{"name":"contains_null","type":"boolean","field-id":509},{"name":"contains_nan","type":["null","boolean"],"default":null,"field-id":518},{"name":"lower_bound","type":["null","bytes"],"default":null,"field-id":510},{"name":"upper_bound","type":["null","bytes"],"default":null,"field-id":511}]},"element-id":508}],"default":null,"field-id":507}]}
       JSON
 
+      # Pre-parsed `Arrow::Avro::Schema` corresponding to `MANIFEST_LIST_AVRO_SCHEMA`.
       MANIFEST_LIST_SCHEMA = Arrow::Avro::Schema.parse(MANIFEST_LIST_AVRO_SCHEMA)
 
+      # Ordered list of `ManifestFile` descriptors belonging to the snapshot.
       getter manifests : Array(ManifestFile)
 
+      # Creates a new `ManifestList` containing `manifests`.
       def initialize(@manifests : Array(ManifestFile) = [] of ManifestFile)
       end
 
+      # Encodes this manifest list into an Apache Iceberg v2 Avro OCF byte buffer.
       def to_avro_ocf(
         snapshot_id : Int64 = 0_i64,
         parent_snapshot_id : Int64? = nil,
@@ -1301,6 +1436,7 @@ module Arrow
         io.to_slice
       end
 
+      # Parses a `ManifestList` from either Apache Iceberg v2 Avro OCF bytes or legacy JSON.
       def self.parse(raw : Bytes) : ManifestList
         if BoundsCodec.ocf?(raw)
           from_avro_ocf(raw)
@@ -1309,6 +1445,7 @@ module Arrow
         end
       end
 
+      # Parses a `ManifestList` directly from Apache Iceberg v2 Avro OCF bytes.
       def self.from_avro_ocf(raw : Bytes) : ManifestList
         manifests = Array(ManifestFile).new
         dec = Arrow::Avro::BinaryDecoder
@@ -1387,6 +1524,7 @@ module Arrow
         )
       end
 
+      # Serializes this manifest list to a legacy JSON string.
       def to_json_string : String
         JSON.build do |json|
           json.object do
@@ -1399,6 +1537,7 @@ module Arrow
         end
       end
 
+      # Parses a `ManifestList` from a legacy JSON string.
       def self.from_json_string(raw : String) : ManifestList
         parsed = JSON.parse(raw)
         raw_manifests = parsed["manifests"]?.try(&.as_a?) || raise Arrow::Error.new("Invalid Iceberg manifest list JSON: missing 'manifests'")
