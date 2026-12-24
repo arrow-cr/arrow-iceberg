@@ -52,6 +52,6 @@ module Arrow
   # ```
   module Iceberg
     # Current semantic version of the `arrow-iceberg` shard.
-    VERSION = "0.1.0"
+    VERSION = "1.0.0"
   end
 end
