@@ -126,9 +126,16 @@ module Arrow
       @answers = {} of String => Answer
       @answers_lock = Sync::Mutex.new
       @answers_size = 0_i64
+
       # Changes of the same table exclude each other while they access the store. They are taken
       # before `@mutex`.
-      @table_locks = Array(Sync::Mutex).new(64) { Sync::Mutex.new }
+      private class TableLock
+        getter mutex = Sync::Mutex.new
+        property waiters = 0
+      end
+
+      @table_locks_guard = Sync::Mutex.new
+      @table_locks = {} of {Array(String), String} => TableLock
 
       # Limits of what is kept to answer repeated requests, above which the oldest is dropped.
       private MAX_ANSWERS      = 100_000
@@ -810,16 +817,30 @@ module Arrow
       # Excludes other changes of the tables `keys` while the block runs.
       private def reserving(keys : Array({Array(String), String}), & : -> T) : T forall T
         # Always taken in the same order.
-        locks = keys.map { |key| (key.hash % @table_locks.size).to_i }.uniq!.sort!
+        sorted = keys.uniq.sort_by! { |k| {k[0], k[1]} }
+        entries = @table_locks_guard.synchronize do
+          sorted.map do |key|
+            entry = (@table_locks[key] ||= TableLock.new)
+            entry.waiters += 1
+            entry
+          end
+        end
         taken = 0
         begin
-          locks.each do |index|
-            @table_locks[index].lock
+          entries.each do |entry|
+            entry.mutex.lock
             taken += 1
           end
           yield
         ensure
-          taken.times { |index| @table_locks[locks[index]].unlock }
+          taken.times { |i| entries[i].mutex.unlock }
+          @table_locks_guard.synchronize do
+            sorted.each_with_index do |key, i|
+              entry = entries[i]
+              entry.waiters -= 1
+              @table_locks.delete(key) if entry.waiters == 0
+            end
+          end
         end
       end
 
