@@ -40,9 +40,11 @@ describe Arrow::Iceberg do
         snap1.parent_snapshot_id.should be_nil
         store.exists?("warehouse/orders/#{snap1.manifest_list}").should be_true
         snap1.manifest_list.ends_with?(".avro").should be_true
-        store.exists?("warehouse/orders/metadata/snap-#{snap1.snapshot_id}-m0.avro").should be_true
-        Arrow::Iceberg::BoundsCodec.ocf?(store.get("warehouse/orders/#{snap1.manifest_list}")).should be_true
-        Arrow::Iceberg::BoundsCodec.ocf?(store.get("warehouse/orders/metadata/snap-#{snap1.snapshot_id}-m0.avro")).should be_true
+        raw_list = store.get("warehouse/orders/#{snap1.manifest_list}")
+        Arrow::Iceberg::BoundsCodec.ocf?(raw_list).should be_true
+        manifests = Arrow::Iceberg::ManifestList.parse(raw_list).manifests
+        manifests.size.should eq(1)
+        Arrow::Iceberg::BoundsCodec.ocf?(store.get("warehouse/orders/#{manifests[0].manifest_path}")).should be_true
         store.exists?("warehouse/orders/metadata/v2.metadata.json").should be_true
         String.new(store.get("warehouse/orders/metadata/version-hint.text")).should eq("2")
 
@@ -652,7 +654,7 @@ describe Arrow::Iceberg do
       rt.add_column("i64", Arrow::DataType.int64)
     end
 
-    bad_field = Arrow::Iceberg::IcebergField.new(99, "x", false, "uuid")
+    bad_field = Arrow::Iceberg::IcebergField.new(99, "x", false, "polygon")
     expect_raises(Arrow::UnsupportedError) { bad_field.to_arrow_type }
   end
 
@@ -667,7 +669,7 @@ describe Arrow::Iceberg do
 
     expect_raises(ArgumentError) { Arrow::Iceberg::PartitionTransform.validate!("bucket[0]") }
     expect_raises(ArgumentError) { Arrow::Iceberg::PartitionTransform.validate!("truncate[0]") }
-    expect_raises(ArgumentError) { Arrow::Iceberg::PartitionTransform.validate!("hour") }
+    expect_raises(ArgumentError) { Arrow::Iceberg::PartitionTransform.validate!("quarter") }
 
     # Null scalar and void transform return nil
     Arrow::Iceberg::PartitionTransform.apply("identity", nil, Arrow::DataType.int64).should be_nil
@@ -892,10 +894,12 @@ describe Arrow::Iceberg do
     rt_list.manifests.size.should eq(1)
     rt_list.manifests[0].manifest_path.should eq("metadata/snap-100-m0.avro")
 
-    # Reject format-version != 2
-    v1_json = %({"format-version":1,"table-uuid":"u","location":"loc","schemas":[]})
-    expect_raises(Arrow::Error, /Unsupported Iceberg format-version 1/) do
-      Arrow::Iceberg::IcebergTableMetadata.from_json_string(v1_json)
+    # Reject format versions this library does not know.
+    {0, 4}.each do |version|
+      json = %({"format-version":#{version},"table-uuid":"u","location":"loc","schemas":[]})
+      expect_raises(Arrow::Error, /Unsupported Iceberg format-version #{version}/) do
+        Arrow::Iceberg::IcebergTableMetadata.from_json_string(json)
+      end
     end
   end
 

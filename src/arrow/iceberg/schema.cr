@@ -1,194 +1,7 @@
-require "json"
-require "arrow-array"
-require "arrow-predicate"
+require "./fields"
 
 module Arrow
   module Iceberg
-    # Pure Arrow scalar value union used for Iceberg partition transforms and predicates.
-    alias ScalarValue = Arrow::PredicateValue
-
-    # A single column definition inside an Apache Iceberg v2 `IcebergSchema`.
-    #
-    # ```
-    # arrow_field = Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false)
-    # field = Arrow::Iceberg::IcebergField.from_arrow_field(arrow_field, id: 2)
-    # field.type           # => "double"
-    # field.to_arrow_field # => Arrow::Field("amount", Float64, nullable: false)
-    # ```
-    struct IcebergField
-      # Unique immutable integer field ID within the table's schema hierarchy.
-      getter id : Int32
-
-      # Column name.
-      getter name : String
-
-      # Returns `true` if the field is non-nullable (`required: true` in Iceberg).
-      getter? required : Bool
-
-      # Canonical Iceberg primitive type string (e.g., `"long"`, `"double"`, `"string"`, `"timestamptz"`).
-      getter type : String
-
-      # Optional column documentation string.
-      getter doc : String?
-
-      # Optional narrower Arrow type hint preserved for lossless round-tripping (e.g., `"int8"`, `"uint32"`).
-      getter arrow_type : String?
-
-      # Optional Arrow time unit name for `timestamp` / `duration` types (e.g., `"nanosecond"`).
-      getter arrow_time_unit : String?
-
-      # Optional Arrow timezone string for `timestamptz` / `timestamp` types (e.g., `"UTC"`).
-      getter arrow_timezone : String?
-
-      # Creates a new `IcebergField` with explicit Iceberg type metadata and optional Arrow hints.
-      def initialize(
-        @id : Int32,
-        @name : String,
-        @required : Bool,
-        @type : String,
-        @doc : String? = nil,
-        @arrow_type : String? = nil,
-        @arrow_time_unit : String? = nil,
-        @arrow_timezone : String? = nil,
-      )
-      end
-
-      # Returns `true` if the column accepts null values (`!required?`).
-      def nullable? : Bool
-        !@required
-      end
-
-      # Converts an `Arrow::Field` into an `IcebergField` assigned the given integer `id`.
-      def self.from_arrow_field(field : Arrow::Field, id : Int32) : IcebergField
-        iceberg_type, a_type, a_unit, a_tz = arrow_to_iceberg_type(field.data_type)
-        doc = field.metadata.try(&.["doc"]?)
-        new(
-          id: id,
-          name: field.name,
-          required: !field.nullable?,
-          type: iceberg_type,
-          doc: doc,
-          arrow_type: a_type,
-          arrow_time_unit: a_unit,
-          arrow_timezone: a_tz,
-        )
-      end
-
-      # Maps this field's Iceberg type (and optional Arrow hints) back to an `Arrow::DataType`.
-      def to_arrow_type : Arrow::DataType
-        case @arrow_type
-        when "int8"   then return Arrow::DataType.int8
-        when "int16"  then return Arrow::DataType.int16
-        when "uint8"  then return Arrow::DataType.uint8
-        when "uint16" then return Arrow::DataType.uint16
-        when "uint32" then return Arrow::DataType.uint32
-        when "uint64" then return Arrow::DataType.uint64
-        when "duration"
-          return Arrow::DataType.duration(parse_time_unit(@arrow_time_unit))
-        end
-
-        case @type.downcase
-        when "boolean"        then Arrow::DataType.boolean
-        when "int", "integer" then Arrow::DataType.int32
-        when "long"           then Arrow::DataType.int64
-        when "float"          then Arrow::DataType.float32
-        when "double"         then Arrow::DataType.float64
-        when "string"         then Arrow::DataType.utf8_view
-        when "binary"         then Arrow::DataType.binary_view
-        when "date"           then Arrow::DataType.date32
-        when "timestamptz"
-          tu = parse_time_unit(@arrow_time_unit)
-          tz = @arrow_timezone || "UTC"
-          Arrow::DataType.timestamp(tu, tz)
-        when "timestamp"
-          tu = parse_time_unit(@arrow_time_unit)
-          Arrow::DataType.timestamp(tu, @arrow_timezone)
-        else
-          raise Arrow::UnsupportedError.new("Unsupported Iceberg column type: #{@type.inspect}")
-        end
-      end
-
-      # Converts this Iceberg field back into an `Arrow::Field`.
-      def to_arrow_field : Arrow::Field
-        meta = @doc ? {"doc" => @doc.not_nil!} : nil
-        Arrow::Field.new(@name, to_arrow_type, nullable: !@required, metadata: meta)
-      end
-
-      # Serializes this field to Apache Iceberg v2 JSON format.
-      def to_json(json : JSON::Builder) : Nil
-        json.object do
-          json.field "id", @id
-          json.field "name", @name
-          json.field "required", @required
-          json.field "type", @type
-          if d = @doc
-            json.field "doc", d
-          end
-          if at = @arrow_type
-            json.field "arrow-type", at
-          end
-          if au = @arrow_time_unit
-            json.field "arrow-time-unit", au
-          end
-          if az = @arrow_timezone
-            json.field "arrow-timezone", az
-          end
-        end
-      end
-
-      # Deserializes an `IcebergField` from parsed Iceberg v2 JSON.
-      def self.from_json_any(any : JSON::Any) : IcebergField
-        new(
-          id: any["id"].as_i,
-          name: any["name"].as_s,
-          required: any["required"].as_bool,
-          type: any["type"].as_s,
-          doc: any["doc"]?.try(&.as_s?),
-          arrow_type: any["arrow-type"]?.try(&.as_s?),
-          arrow_time_unit: any["arrow-time-unit"]?.try(&.as_s?),
-          arrow_timezone: any["arrow-timezone"]?.try(&.as_s?),
-        )
-      rescue ex : KeyError | TypeCastError
-        raise Arrow::SchemaError.new("Invalid Iceberg field JSON: #{ex.message}")
-      end
-
-      private def self.arrow_to_iceberg_type(dt : Arrow::DataType) : {String, String?, String?, String?}
-        case dt.kind
-        when .boolean? then {"boolean", nil, nil, nil}
-        when .int8?    then {"int", "int8", nil, nil}
-        when .int16?   then {"int", "int16", nil, nil}
-        when .int32?   then {"int", nil, nil, nil}
-        when .int64?   then {"long", nil, nil, nil}
-        when .uint8?   then {"int", "uint8", nil, nil}
-        when .uint16?  then {"int", "uint16", nil, nil}
-        when .uint32?  then {"long", "uint32", nil, nil}
-        when .uint64?  then {"long", "uint64", nil, nil}
-        when .float32? then {"float", nil, nil, nil}
-        when .float64? then {"double", nil, nil, nil}
-        when .utf8_view?
-          {"string", nil, nil, nil}
-        when .binary_view?
-          {"binary", nil, nil, nil}
-        when .date32?
-          {"date", nil, nil, nil}
-        when .timestamp?
-          tu = dt.time_unit.try(&.to_s)
-          tz = dt.timezone
-          type_str = tz ? "timestamptz" : "timestamp"
-          {type_str, nil, tu, tz}
-        when .duration?
-          tu = dt.time_unit.try(&.to_s)
-          {"long", "duration", tu, nil}
-        else
-          raise Arrow::UnsupportedError.new("Iceberg schema does not support #{dt}")
-        end
-      end
-
-      private def parse_time_unit(raw : String?) : Arrow::TimeUnit
-        Arrow::TimeUnit.from_name?(raw) || Arrow::TimeUnit::Nanosecond
-      end
-    end
-
     # Apache Iceberg v2 schema with explicit integer field IDs and schema evolution support.
     #
     # ```
@@ -208,6 +21,8 @@ module Arrow
 
       @by_id : Hash(Int32, IcebergField)
       @by_name : Hash(String, IcebergField)
+      # Where nested fields are, by id.
+      @places : Hash(Int32, FieldPlace)?
 
       # Creates a new `IcebergSchema` with `schema_id`, `fields`, and optional `identifier_field_ids`.
       def initialize(
@@ -219,24 +34,32 @@ module Arrow
         @by_name = Hash(String, IcebergField).new(initial_capacity: @fields.size)
         @fields.each do |f|
           @by_id[f.id] = f
-          @by_name[f.name] = f
+          @by_name[f.name] ||= f
+        end
+        @fields.each_with_index { |field, i| index_children(field, FieldPlace.new(field.name, [i], false, false)) if field.nested? }
+      end
+
+      private def index_children(field : IcebergField, place : FieldPlace) : Nil
+        places = @places ||= {} of Int32 => FieldPlace
+        field.children.each_with_index do |child, i|
+          at = FieldPlace.new("#{place.name}.#{child.name}", place.path + [i], place.repeated? || !field.struct?, place.optional? || field.nullable?)
+          @by_id[child.id] ||= child
+          @by_name[at.name] ||= child
+          places[child.id] ||= at
+          index_children(child, at) if child.nested?
         end
       end
 
       # Builds an `IcebergSchema` from an `Arrow::Schema`, assigning sequential field IDs
-      # starting from `starting_field_id`.
+      # starting from `starting_field_id`: first to the columns, then to the fields in them.
       def self.from_arrow_schema(
         schema : Arrow::Schema,
         schema_id : Int32 = 0,
         starting_field_id : Int32 = 1,
+        format_version : Int32 = 2,
       ) : IcebergSchema
-        fields = Array(IcebergField).new(schema.size)
-        next_id = starting_field_id
-        schema.fields.each do |f|
-          fields << IcebergField.from_arrow_field(f, next_id)
-          next_id += 1
-        end
-        new(schema_id, fields)
+        last = starting_field_id - 1
+        new(schema_id, IcebergField.from_arrow_fields(schema.fields, format_version, -> { last += 1 }))
       end
 
       # Converts this Iceberg schema back into an `Arrow::Schema`.
@@ -244,19 +67,101 @@ module Arrow
         Arrow::Schema.new(@fields.map(&.to_arrow_field))
       end
 
-      # Looks up an `IcebergField` by its integer `id`, returning `nil` if absent.
+      # :nodoc:
+      # What predicates can be about: the columns, and the fields of structs by their path.
+      getter filter_schema : Arrow::Schema do
+        found = @fields.map(&.to_arrow_field)
+        names = found.map(&.name).to_set
+        @places.try &.each do |id, place|
+          next if place.repeated? || !names.add?(place.name)
+          field = @by_id[id].to_arrow_field.with_name(place.name)
+          found << (place.optional? ? field.with_nullable(true) : field)
+        end
+        Arrow::Schema.new(found)
+      end
+
+      # Looks up a column or nested field by its integer `id`, returning `nil` if absent.
       def field_by_id(id : Int32) : IcebergField?
         @by_id[id]?
       end
 
-      # Looks up an `IcebergField` by column `name`, returning `nil` if absent.
+      # Looks up a column by `name`, or a nested field by its path, such as `"address.city"`,
+      # `"tags.element"`, or `"prices.value"`. Returns `nil` if absent.
       def field_by_name(name : String) : IcebergField?
         @by_name[name]?
       end
 
+      # Returns the name of the column with the given `id`, or the path of the nested field.
+      def name_of(id : Int32) : String?
+        place(id).try(&.name)
+      end
+
+      # :nodoc:
+      # Where the field with `id` is.
+      def place(id : Int32) : FieldPlace?
+        @places.try(&.[id]?) || @fields.index(&.id.== id).try { |i| FieldPlace.new(@fields[i].name, [i], false, false) }
+      end
+
+      # :nodoc:
+      # The column that has the field with `id`.
+      def column_of(id : Int32) : IcebergField?
+        place(id).try { |found| @fields[found.path[0]] }
+      end
+
+      # Yields all columns and nested fields.
+      def each_field(&block : IcebergField ->) : Nil
+        @fields.each do |field|
+          block.call(field)
+          field.each_nested(&block)
+        end
+      end
+
+      # :nodoc:
+      # Whether bounds and partition values of all fields look the same as in `other`.
+      def same_values?(other : IcebergSchema) : Bool
+        return true if same?(other)
+        same = true
+        each_field do |field|
+          found = other.field_by_id(field.id) if same && !field.nested?
+          same = false if found && !field.same_values?(found)
+        end
+        same
+      end
+
       # Returns the highest assigned field ID in `#fields`, or `0` if empty.
       def max_field_id : Int32
-        @fields.max_of?(&.id) || 0
+        @fields.max_of?(&.max_id) || 0
+      end
+
+      # Returns the columns `names` in that order. Nested fields are given by their path, which
+      # leaves only those parts of their column.
+      #
+      # ```
+      # schema.select(["id", "address.city"]).to_arrow_schema # => id, address: Struct<city>
+      # ```
+      def select(names : Array(String)) : IcebergSchema
+        order = [] of Int32
+        wanted = Set(Int32).new
+        names.each do |name|
+          field = @by_name[name]? || raise Arrow::SchemaError.new("Column #{name.inspect} does not exist in the Iceberg table")
+          wanted << field.id
+          column = column_of(field.id).not_nil!
+          order << column.id unless order.includes?(column.id)
+        end
+        IcebergSchema.new(@schema_id, order.map { |id| prune(@by_id[id], wanted).not_nil! })
+      end
+
+      # :nodoc:
+      # `field` with only those parts that are, contain, or are in one of `ids`.
+      def prune(field : IcebergField, ids : Set(Int32)) : IcebergField?
+        return field if ids.includes?(field.id)
+        return unless field.nested?
+        kept = field.children.compact_map { |child| prune(child, ids) }
+        return if kept.empty?
+        # A map needs its keys.
+        kept = [field.children[0], kept[-1]] if field.type == "map" && kept.size < 2 && kept[0].name == "value"
+        kept = field.children if field.type == "map" && kept.size < 2
+        field.with(children: kept)
       end
 
       # Returns a new `IcebergSchema` with an appended column and incremented schema/field IDs.
@@ -268,9 +173,6 @@ module Arrow
         new_schema_id : Int32? = nil,
         field_id : Int32? = nil,
       ) : IcebergSchema
-        if @by_name.has_key?(name)
-          raise Arrow::SchemaError.new("Column #{name.inspect} already exists in Iceberg schema #{@schema_id}")
-        end
         meta = doc ? {"doc" => doc} : nil
         afield = Arrow::Field.new(name, data_type, nullable: nullable, metadata: meta)
         add_column(afield, new_schema_id: new_schema_id, field_id: field_id)
@@ -282,34 +184,148 @@ module Arrow
         new_schema_id : Int32? = nil,
         field_id : Int32? = nil,
       ) : IcebergSchema
-        if @by_name.has_key?(field.name)
+        if @fields.any?(&.name.== field.name)
           raise Arrow::SchemaError.new("Column #{field.name.inspect} already exists in Iceberg schema #{@schema_id}")
         end
         assigned_id = field_id || (max_field_id + 1)
         sid = new_schema_id || (@schema_id + 1)
-        new_fields = @fields.dup
-        new_fields << IcebergField.from_arrow_field(field, assigned_id)
-        IcebergSchema.new(sid, new_fields, @identifier_field_ids.dup)
+        IcebergSchema.new(sid, @fields + [IcebergField.from_arrow_field(field, assigned_id)], @identifier_field_ids.dup)
       end
 
       # Evolves this schema to match `new_schema`, preserving field IDs for existing
       # columns by name and assigning monotonically increasing field IDs to new columns.
+      # The same goes for the fields of structs, also those in lists and maps.
       def evolve(
         new_schema : Arrow::Schema,
         new_schema_id : Int32,
         last_column_id : Int32,
+        format_version : Int32 = 2,
       ) : {IcebergSchema, Int32}
-        next_id = Math.max(last_column_id, max_field_id)
-        evolved_fields = Array(IcebergField).new(new_schema.size)
-        new_schema.fields.each do |af|
-          if existing = @by_name[af.name]?
-            evolved_fields << IcebergField.from_arrow_field(af, existing.id)
+        last = Math.max(last_column_id, max_field_id)
+        fields = evolve_fields(@fields, new_schema.fields, format_version, "", -> { last += 1 })
+        evolved = IcebergSchema.new(new_schema_id, fields)
+        kept = @identifier_field_ids.select { |id| evolved.field_by_id(id) }
+        {IcebergSchema.new(new_schema_id, fields, kept), last}
+      end
+
+      # :nodoc:
+      # The same for the field with `id` alone, at any level, which becomes `field`.
+      def evolve_at(id : Int32, field : Arrow::Field, new_schema_id : Int32, last_column_id : Int32, format_version : Int32) : {IcebergSchema, Int32}
+        last = Math.max(last_column_id, max_field_id)
+        fields = @fields.map { |existing| evolve_within(existing, id, field, format_version, -> { last += 1 }) }
+        evolved = IcebergSchema.new(new_schema_id, fields)
+        {IcebergSchema.new(new_schema_id, fields, @identifier_field_ids.select { |known| evolved.has_field?(known) }), last}
+      end
+
+      private def evolve_within(existing : IcebergField, id : Int32, field : Arrow::Field, format_version : Int32, next_id : -> Int32) : IcebergField
+        return evolve_field(existing, field, format_version, name_of(id).not_nil!, next_id) if existing.id == id
+        return existing unless existing.nested?
+        children = existing.children.map { |child| evolve_within(child, id, field, format_version, next_id) }
+        # Keys that differ have to stay different.
+        if existing.type == "map" && children[0] != existing.children[0]
+          raise Arrow::SchemaError.new("Cannot change the keys of Iceberg map #{name_of(existing.id).inspect}")
+        end
+        existing.with(children: children)
+      end
+
+      private def evolve_fields(existing : Array(IcebergField), fields : Array(Arrow::Field), format_version : Int32, prefix : String, next_id : -> Int32) : Array(IcebergField)
+        known = existing.to_h { |field| {field.name, field} }
+        added = {} of String => Int32
+        fields.each { |field| added[field.name] = next_id.call unless known.has_key?(field.name) }
+        fields.map do |field|
+          if found = known[field.name]?
+            evolve_field(found, field, format_version, "#{prefix}#{field.name}", next_id)
           else
-            next_id += 1
-            evolved_fields << IcebergField.from_arrow_field(af, next_id)
+            IcebergField.from_arrow_field(field, added[field.name], format_version, &next_id)
           end
         end
-        {IcebergSchema.new(new_schema_id, evolved_fields, @identifier_field_ids.dup), next_id}
+      end
+
+      # `field` with the id of `existing`, if Iceberg allows changing `existing` to it.
+      private def evolve_field(existing : IcebergField, field : Arrow::Field, format_version : Int32, path : String, next_id : -> Int32) : IcebergField
+        dt = field.data_type
+        if dt == existing.to_arrow_type
+          # The Arrow type alone does not tell a UUID from other binary values, for example.
+          evolved = existing.with(required: !field.nullable?, doc: field.metadata.try(&.["doc"]?))
+        elsif existing.nested?
+          fields = case
+                   when existing.struct? && dt.struct?           then dt.child_fields
+                   when existing.type == "list" && dt.list_like? then [dt.child_field.with_name("element")]
+                   when existing.type == "map" && dt.map?        then [dt.child_field(0).with_name("key").with_nullable(false), dt.child_field(1).with_name("value")]
+                   end
+          raise Arrow::SchemaError.new("Cannot change Iceberg column #{path.inspect} from #{existing.type} to #{dt}") unless fields
+          raise Arrow::SchemaError.new("Iceberg struct #{path.inspect} needs a field") if fields.empty?
+          children = evolve_fields(existing.children, fields, format_version, "#{path}.", next_id)
+          if existing.type == "map" && !same_key?(existing.children[0], children[0])
+            raise Arrow::SchemaError.new("Cannot change the keys of Iceberg map #{path.inspect}")
+          end
+          evolved = existing.with(required: !field.nullable?, doc: field.metadata.try(&.["doc"]?), children: children)
+        else
+          evolved = IcebergField.from_arrow_field(field, existing.id, format_version, &next_id)
+          unless evolved.type == existing.type || promotion?(existing, evolved, format_version)
+            raise Arrow::SchemaError.new("Cannot change Iceberg column #{path.inspect} from #{existing.type} to #{evolved.type}")
+          end
+          unless holds_all?(evolved.to_arrow_type, existing.to_arrow_type)
+            raise Arrow::SchemaError.new("Cannot change Iceberg column #{path.inspect} from #{existing.to_arrow_type} to #{evolved.to_arrow_type}, which does not have all of its values")
+          end
+          evolved = evolved.with(
+            initial_default: SingleValueJson.convert(existing.initial_default, existing, evolved),
+            write_default: SingleValueJson.convert(existing.write_default, existing, evolved),
+          )
+        end
+        if evolved.required? && !existing.required?
+          raise Arrow::SchemaError.new("Cannot make optional Iceberg column #{path.inspect} required")
+        end
+        evolved
+      end
+
+      # Whether an integer or time type has all values of another one.
+      private def holds_all?(type : Arrow::DataType, other : Arrow::DataType) : Bool
+        if type.integer? && other.integer?
+          return false if signed?(other) && !signed?(type)
+          digits(type) >= digits(other)
+        elsif (unit = type.time_unit) && (known = other.time_unit)
+          unit >= known
+        else
+          true
+        end
+      end
+
+      private def signed?(type : Arrow::DataType) : Bool
+        type.kind.in?(Arrow::TypeKind::Int8, Arrow::TypeKind::Int16, Arrow::TypeKind::Int32, Arrow::TypeKind::Int64)
+      end
+
+      # Bits of the greatest value.
+      private def digits(type : Arrow::DataType) : Int32
+        case type.kind
+        when .int8?   then 7
+        when .uint8?  then 8
+        when .int16?  then 15
+        when .uint16? then 16
+        when .int32?  then 31
+        when .uint32? then 32
+        when .int64?  then 63
+        else               64
+        end
+      end
+
+      # Whether keys keep their fields, so that keys that differ stay different.
+      private def same_key?(before : IcebergField, after : IcebergField) : Bool
+        before.id == after.id && before.children.size == after.children.size && before.children.zip(after.children).all? { |a, b| same_key?(a, b) }
+      end
+
+      private def promotion?(from : IcebergField, to : IcebergField, format_version : Int32) : Bool
+        case from.type
+        when "unknown" then format_version >= 3
+        when "date"    then format_version >= 3 && to.type.in?("timestamp", "timestamp_ns")
+        when "int"     then to.type == "long"
+        when "float"   then to.type == "double"
+        when .starts_with?("decimal")
+          return false unless to.type.starts_with?("decimal")
+          a, b = from.to_arrow_type, to.to_arrow_type
+          a.decimal_scale == b.decimal_scale && a.decimal_precision <= b.decimal_precision
+        else false
+        end
       end
 
       # Serializes this schema to Apache Iceberg v2 JSON format.
@@ -332,6 +348,32 @@ module Arrow
         end
       end
 
+      # Raises `Arrow::SchemaError` if a column has a type that `format_version` does not define,
+      # or a name or id that is used twice.
+      def validate!(format_version : Int32) : Nil
+        raise Arrow::SchemaError.new("Iceberg schema #{@schema_id} uses a column name twice") if @fields.uniq(&.name).size != @fields.size
+        @fields.each(&.validate_type(format_version))
+        ids = [] of Int32
+        each_field { |field| ids << field.id }
+        raise Arrow::SchemaError.new("Iceberg schema #{@schema_id} uses a field id twice") if ids.uniq.size != ids.size
+      end
+
+      # :nodoc:
+      # Raises `Arrow::SchemaError` unless the field `id` may identify rows: it and all structs
+      # that it is in have to be required, and it may be neither in a list or map nor a
+      # floating-point number.
+      def validate_identifier!(id : Int32) : Nil
+        field = field_by_id(id) || raise Arrow::SchemaError.new("Iceberg schema #{@schema_id} has no field #{id} to identify rows")
+        found = place(id).not_nil!
+        return if field.required? && !found.optional? && !found.repeated? && !field.nested? && !field.type.in?("float", "double", "variant", "unknown") && !TypeNames.geo?(field.type)
+        raise Arrow::SchemaError.new("Iceberg column #{found.name.inspect} cannot identify rows: it has to be required, as all structs around it, and neither nested nor a floating-point number")
+      end
+
+      # Whether a column or nested field has the id `id`.
+      def has_field?(id : Int32) : Bool
+        !field_by_id(id).nil?
+      end
+
       # Serializes this schema to a JSON string.
       def to_json_string : String
         JSON.build { |json| to_json(json) }
@@ -339,6 +381,7 @@ module Arrow
 
       # Deserializes an `IcebergSchema` from parsed Iceberg v2 JSON.
       def self.from_json_any(any : JSON::Any) : IcebergSchema
+        any = JSON::Any.new(any.as_h)
         sid = any["schema-id"]?.try(&.as_i?) || 0
         raw_fields = any["fields"]?.try(&.as_a?) || raise Arrow::SchemaError.new("Iceberg schema missing 'fields'")
         fields = raw_fields.map { |f| IcebergField.from_json_any(f) }
@@ -347,13 +390,30 @@ module Arrow
           raw_ids.each { |i| ident_ids << i.as_i }
         end
         new(sid, fields, ident_ids)
-      rescue ex : KeyError | TypeCastError
+      rescue ex : KeyError | TypeCastError | OverflowError
         raise Arrow::SchemaError.new("Invalid Iceberg schema JSON: #{ex.message}")
       end
 
       # Returns `true` if `other` has the same schema ID, fields, and identifier field IDs.
       def ==(other : IcebergSchema) : Bool
         @schema_id == other.schema_id && @fields == other.fields && @identifier_field_ids == other.identifier_field_ids
+      end
+    end
+
+    # :nodoc:
+    # Where a field is in a schema.
+    #
+    # - `name` : its path, with a dot between the names
+    # - `path` : position of the column, then that of each part
+    # - `repeated` : whether it is in a list or map, so that rows may have several values
+    # - `optional` : whether a struct, list, or map around it may be null
+    record FieldPlace, name : String, path : Array(Int32), repeated : Bool, optional : Bool do
+      def repeated? : Bool
+        @repeated
+      end
+
+      def optional? : Bool
+        @optional
       end
     end
 
@@ -375,55 +435,86 @@ module Arrow
       # Regular expression matching parameterized `truncate[N]` partition transforms.
       TRUNCATE_RE = /\Atruncate\[(\d+)\]\z/
 
-      # Validates that `transform` is a supported Iceberg v2 partition transform string.
+      # Whether `transform` can be evaluated. Metadata may name others, which are ignored
+      # when reading.
+      def known?(transform : String) : Bool
+        validate!(transform)
+        true
+      rescue ArgumentError
+        false
+      end
+
+      # Validates that `transform` is a supported Iceberg partition transform string.
       # Raises `ArgumentError` if unsupported or if `N <= 0` for `bucket[N]` / `truncate[N]`.
       def validate!(transform : String) : Nil
         case transform
-        when "identity", "year", "month", "day", "void"
+        when "identity", "year", "month", "day", "hour", "void"
           return
-        when BUCKET_RE
-          n = $1.to_i
-          raise ArgumentError.new("Iceberg bucket transform requires N > 0, got #{transform.inspect}") unless n > 0
-        when TRUNCATE_RE
-          n = $1.to_i
-          raise ArgumentError.new("Iceberg truncate transform requires N > 0, got #{transform.inspect}") unless n > 0
+        when BUCKET_RE, TRUNCATE_RE
+          n = $1.to_i?
+          raise ArgumentError.new("Iceberg partition transform requires a width in 1..#{Int32::MAX}, got #{transform.inspect}") unless n && n > 0
         else
           raise ArgumentError.new("Unsupported Iceberg partition transform: #{transform.inspect}")
         end
       end
 
-      # Returns `true` if `transform` preserves ordering for range predicate pruning
-      # (`"identity"`, `"year"`, `"month"`, `"day"`, or `"truncate[N]"`).
-      def monotonic?(transform : String) : Bool
-        transform == "identity" ||
-          transform == "year" ||
-          transform == "month" ||
-          transform == "day" ||
-          TRUNCATE_RE.matches?(transform)
+      # Raises `Arrow::SchemaError` if `transform` is not defined for `data_type`.
+      def validate_source!(transform : String, column : String, data_type : Arrow::DataType) : Nil
+        kind = data_type.kind
+        ok = case transform
+             when "year", "month", "day" then kind.date32? || kind.timestamp?
+             when "hour"                 then kind.timestamp?
+             when BUCKET_RE
+               data_type.integer? || data_type.decimal? || kind.date32? || data_type.time? || kind.timestamp? || kind.utf8_view? || kind.binary_view? || kind.fixed_size_binary? || kind.duration?
+             when TRUNCATE_RE then data_type.integer? || data_type.decimal? || kind.utf8_view? || kind.binary_view? || kind.duration?
+             else                  !data_type.nested?
+             end
+        return if ok
+        raise Arrow::SchemaError.new("Iceberg transform #{transform.inspect} is not defined for column #{column.inspect} of type #{data_type}")
       end
 
-      # Applies `transform` to `value` of `data_type`, returning its canonical
-      # string partition value (or `nil` if null / not applicable).
-      def apply(transform : String, value : ScalarValue, data_type : Arrow::DataType) : String?
+      # Raises `Arrow::SchemaError` if `transform` cannot be applied to the field `id` of `schema`.
+      def validate_source!(transform : String, schema : IcebergSchema, id : Int32) : Nil
+        field = schema.field_by_id(id).not_nil!
+        place = schema.place(id).not_nil!
+        if place.repeated?
+          raise Arrow::SchemaError.new("Iceberg transforms do not apply to #{place.name.inspect}, which is in a list or map")
+        end
+        if TypeNames.geo?(field.type) && transform != "void"
+          raise Arrow::SchemaError.new("Iceberg transform #{transform.inspect} is not defined for column #{place.name.inspect} of type #{field.type}")
+        end
+        validate_source!(transform, place.name, field.to_arrow_type)
+      end
+
+      # Returns `true` if `transform` preserves the ordering of its input values
+      # (`identity`, `year`, `month`, `day`, `hour`, `truncate[W]`).
+      def monotonic?(transform : String) : Bool
+        transform == "identity" || temporal?(transform) || TRUNCATE_RE.matches?(transform)
+      end
+
+      # Returns `true` for `year`, `month`, `day`, and `hour`.
+      def temporal?(transform : String) : Bool
+        transform.in?("year", "month", "day", "hour")
+      end
+
+      # Applies `transform` to `value` of Arrow type `data_type` and returns its string
+      # representation (e.g. `"2025-03-13"`, `"2025-03-13-22"`, or `"7"`), or `nil` when
+      # `value` is null or untransformable. UUIDs get their usual form if `iceberg_type` says
+      # that `value` is one.
+      def apply(transform : String, value : ScalarValue, data_type : Arrow::DataType, iceberg_type : String = "") : String?
         return nil if value.nil?
 
         case transform
         when "void"
           nil
         when "identity"
-          value.is_a?(Bytes) ? String.new(value) : value.to_s
-        when "year"
-          t = value_to_time(value, data_type)
-          t ? ("%04d" % t.year) : nil
-        when "month"
-          t = value_to_time(value, data_type)
-          t ? ("%04d-%02d" % [t.year, t.month]) : nil
-        when "day"
-          t = value_to_time(value, data_type)
-          t ? ("%04d-%02d-%02d" % [t.year, t.month, t.day]) : nil
+          Literals.format(value, data_type, iceberg_type)
+        when "year", "month", "day", "hour"
+          micros = to_micros(value, data_type) || return nil
+          temporal_label(transform, ordinal(transform, micros))
         when BUCKET_RE
           n = $1.to_i
-          h = hash_value_32(value)
+          h = hash_value_32(value, data_type)
           return nil unless h
           ((h & 0x7FFF_FFFF_u32) % n.to_u32).to_s
         when TRUNCATE_RE
@@ -431,14 +522,18 @@ module Arrow
           case value
           when String
             value.size <= width ? value : value[0, width]
+          when Bytes
+            String.new(value[0, Math.min(width, value.size)])
           when Int8, Int16, Int32, Int64
             iv = value.to_i64
-            w = width.to_i64
-            (iv - (((iv % w) + w) % w)).to_s
+            truncated = iv.to_i128 - iv % width
+            # Java and others wrap around at the end of the range.
+            (value.is_a?(Int64) ? truncated.to_i64! : data_type.kind.int64? ? truncated.to_i64! : truncated.to_i32!).to_s
           when UInt8, UInt16, UInt32, UInt64
             uv = value.to_u64
-            w = width.to_u64
-            (uv - (uv % w)).to_s
+            (uv - (uv % width.to_u64)).to_s
+          when Int128
+            format_value(value - (value % width), data_type)
           else
             nil
           end
@@ -447,46 +542,131 @@ module Arrow
         end
       end
 
-      # Converts a `Date32` (days since epoch) or `Timestamp` scalar to UTC `Time`.
-      private def value_to_time(value : ScalarValue, dt : Arrow::DataType) : Time?
-        case dt.kind
-        when .date32?
-          days = value.is_a?(Int32 | Int64) ? value.to_i64 : return nil
-          Time.unix(days * 86_400_i64)
-        when .timestamp?
-          raw = value.is_a?(Int32 | Int64) ? value.to_i64 : return nil
-          case dt.time_unit || Arrow::TimeUnit::Nanosecond
-          when .second?      then Time.unix(raw)
-          when .millisecond? then Time.unix_ms(raw)
-          when .microsecond? then Time.unix_ns(raw * 1_000_i64)
-          else                    Time.unix_ns(raw)
-          end
-        else
-          if value.is_a?(Int64)
-            Time.unix_ms(value)
-          else
-            nil
-          end
+      # Parses the label produced by `#apply` for a temporal `transform` into the integer
+      # stored in Iceberg manifests (years, months, days, or hours since 1970-01-01).
+      def temporal_ordinal(transform : String, label : String) : Int32?
+        return unless label =~ /\A(-?\d+)(?:-(\d\d))?(?:-(\d\d))?(?:-(\d\d))?\z/
+        year = $1.to_i64? || return
+        month = $~[2]?.try(&.to_i64) || 1_i64
+        day = $~[3]?.try(&.to_i64) || 1_i64
+        hour = $~[4]?.try(&.to_i64) || 0_i64
+        return unless year.abs < 1_000_000
+        value = case transform
+                when "year"  then year - 1970
+                when "month" then (year - 1970) * 12 + month - 1
+                when "day"   then civil_to_days(year, month, day)
+                when "hour"  then civil_to_days(year, month, day) * 24 + hour
+                else              return
+                end
+        value.to_i32 if Int32::MIN <= value <= Int32::MAX
+      end
+
+      # Formats a manifest integer for a temporal `transform` as `#apply` does.
+      def temporal_label(transform : String, ordinal : Int32 | Int64) : String
+        o = ordinal.to_i64
+        case transform
+        when "year"  then "%04d" % (o + 1970)
+        when "month" then "%04d-%02d" % {o // 12 + 1970, o % 12 + 1}
+        when "day"   then "%04d-%02d-%02d" % days_to_civil(o)
+        else              "%04d-%02d-%02d-%02d" % {*days_to_civil(o // 24), o % 24}
         end
       end
 
-      # Deterministic 32-bit MurmurHash3 x86 hash (seed = 0), matching Apache Iceberg spec bucket hash.
-      private def hash_value_32(value : ScalarValue) : UInt32?
+      # String form of `value` used for partition values and column bounds: raw integers
+      # for dates and timestamps, and decimal notation for decimals.
+      def format_value(value : ScalarValue, data_type : Arrow::DataType) : String?
+        case value
+        when Nil    then nil
+        when Bytes  then String.new(value)
+        when Int128 then data_type.decimal? ? format_decimal(value, data_type.decimal_scale.to_i32) : value.to_s
+        else             value.to_s
+        end
+      end
+
+      # :nodoc:
+      def format_decimal(value : Int128, scale : Int32) : String
+        return value.to_s if scale <= 0
+        digits = value.abs.to_s.rjust(scale + 1, '0')
+        "#{"-" if value < 0}#{digits[0...-scale]}.#{digits[-scale..]}"
+      end
+
+      # :nodoc:
+      # Minimal big-endian two's complement encoding of an unscaled decimal.
+      def decimal_bytes(value : Int128) : Bytes
+        buf = Bytes.new(16)
+        IO::ByteFormat::BigEndian.encode(value, buf)
+        skip = 0
+        sign = value < 0 ? 0xFF_u8 : 0x00_u8
+        while skip < 15 && buf[skip] == sign && (buf[skip + 1] & 0x80) == (sign & 0x80)
+          skip += 1
+        end
+        buf[skip..]
+      end
+
+      private def ordinal(transform : String, micros : Int64) : Int64
+        case transform
+        when "hour" then micros // 3_600_000_000_i64
+        when "day"  then micros // 86_400_000_000_i64
+        else
+          year, month, _ = days_to_civil(micros // 86_400_000_000_i64)
+          transform == "year" ? year - 1970 : (year - 1970) * 12 + month - 1
+        end
+      end
+
+      # First day, counted from 1970-01-01, of the year or month that the day `days` is in.
+      def period_start(days : Int64, year : Bool) : Int64
+        y, m, _ = days_to_civil(days)
+        civil_to_days(y, year ? 1_i64 : m, 1_i64)
+      end
+
+      # Proleptic Gregorian conversions; `Time` only covers years 1 to 9999.
+      private def days_to_civil(days : Int64) : {Int64, Int64, Int64}
+        z = days + 719_468
+        era = z // 146_097
+        doe = z % 146_097
+        yoe = (doe - doe // 1460 + doe // 36_524 - doe // 146_096) // 365
+        doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+        mp = (5 * doy + 2) // 153
+        month = mp < 10 ? mp + 3 : mp - 9
+        {yoe + era * 400 + (month <= 2 ? 1 : 0), month.to_i64, doy - (153 * mp + 2) // 5 + 1}
+      end
+
+      private def civil_to_days(year : Int64, month : Int64, day : Int64) : Int64
+        y = month <= 2 ? year - 1 : year
+        yoe = y % 400
+        doy = (153 * (month > 2 ? month - 3 : month + 9) + 2) // 5 + day - 1
+        (y // 400) * 146_097 + yoe * 365 + yoe // 4 - yoe // 100 + doy - 719_468
+      end
+
+      # Microseconds since the epoch, rounded down, of a date or timestamp value.
+      private def to_micros(value : ScalarValue, dt : Arrow::DataType) : Int64?
+        return unless value.is_a?(Int32 | Int64)
+        raw = value.to_i64
+        case dt.kind
+        when .date32?    then raw * 86_400_000_000_i64
+        when .timestamp? then TimestampUnits.to_micros(raw, dt.time_unit)
+        when .time32?, .time64?
+          TimestampUnits.to_micros(raw, dt.time_unit)
+        end
+      rescue OverflowError
+        nil
+      end
+
+      private def hash_value_32(value : ScalarValue, dt : Arrow::DataType) : UInt32?
         bytes = case value
-                when String
-                  value.to_slice
-                when Bytes
-                  value
+                when String then value.to_slice
+                when Bytes  then value
+                when Bool   then Bytes[value ? 1_u8 : 0_u8]
+                when Int128 then decimal_bytes(value)
                 when Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64
-                  io = IO::Memory.new(8)
-                  io.write_bytes(value.to_i64, IO::ByteFormat::LittleEndian)
-                  io.to_slice
-                when Bool
-                  Bytes[value ? 1_u8 : 0_u8]
+                  long = dt.kind.timestamp? || dt.time? ? to_micros(value, dt) : value.to_i64!
+                  return nil unless long
+                  buf = uninitialized UInt8[8]
+                  IO::ByteFormat::LittleEndian.encode(long, buf.to_slice)
+                  return murmur3_32(buf.to_slice)
                 else
                   return nil
                 end
-
         murmur3_32(bytes)
       end
 
@@ -579,27 +759,50 @@ module Arrow
         @transform : String = "identity",
       )
         PartitionTransform.validate!(@transform)
+        @source_ids = [@source_id]
+      end
+
+      # Creates a field with several source columns or with a transform this library does
+      # not know, as found in metadata.
+      def initialize(@source_ids : Array(Int32), @field_id : Int32, @name : String, @transform : String)
+        @source_id = @source_ids.first? || raise ArgumentError.new("Iceberg partition field #{@name.inspect} has no source")
+      end
+
+      # Field IDs of all source columns; more than one for multi-argument transforms.
+      getter source_ids : Array(Int32)
+
+      # Whether the partition values of this field can be computed and interpreted.
+      def supported? : Bool
+        @source_ids.size == 1 && PartitionTransform.known?(@transform)
       end
 
       # Serializes this partition field to Apache Iceberg v2 JSON format.
       def to_json(json : JSON::Builder) : Nil
         json.object do
-          json.field "source-id", @source_id
+          if @source_ids.size == 1
+            json.field "source-id", @source_id
+          else
+            json.field "source-ids", @source_ids
+          end
           json.field "field-id", @field_id
           json.field "name", @name
           json.field "transform", @transform
         end
       end
 
-      # Deserializes a `PartitionField` from parsed Iceberg v2 JSON.
-      def self.from_json_any(any : JSON::Any) : PartitionField
+      # Deserializes a `PartitionField` from parsed Iceberg JSON. `default_field_id` applies
+      # to format version 1, where partition fields need not have ids.
+      def self.from_json_any(any : JSON::Any, default_field_id : Int32? = nil) : PartitionField
+        any = JSON::Any.new(any.as_h)
+        sources = any["source-ids"]?.try(&.as_a?).try(&.map(&.as_i)) || [any["source-id"].as_i]
+        raise Arrow::SchemaError.new("Invalid Iceberg partition field JSON: no source ids") if sources.empty?
         new(
-          source_id: any["source-id"].as_i,
-          field_id: any["field-id"].as_i,
+          source_ids: sources,
+          field_id: any["field-id"]?.try(&.as_i) || default_field_id || any["field-id"].as_i,
           name: any["name"].as_s,
           transform: any["transform"].as_s,
         )
-      rescue ex : KeyError | TypeCastError
+      rescue ex : KeyError | TypeCastError | OverflowError
         raise Arrow::SchemaError.new("Invalid Iceberg partition field JSON: #{ex.message}")
       end
     end
@@ -642,6 +845,7 @@ module Arrow
         next_fid = starting_field_id
         definitions.each do |(col_name, transform)|
           src = schema.field_by_name(col_name) || raise Arrow::SchemaError.new("Partition source column #{col_name.inspect} not found in Iceberg schema")
+          PartitionTransform.validate_source!(transform, schema, src.id)
           part_name = transform == "identity" ? col_name : "#{col_name}_#{transform.gsub(/[\[\]]/, "_")}".rstrip('_')
           fields << PartitionField.new(src.id, next_fid, part_name, transform)
           next_fid += 1
@@ -690,13 +894,25 @@ module Arrow
         end
       end
 
-      # Deserializes an `IcebergPartitionSpec` from parsed Iceberg v2 JSON.
+      # Whether the partition values of all fields can be computed.
+      def supported? : Bool
+        @fields.all?(&.supported?)
+      end
+
+      # Whether `other` partitions data alike, regardless of ids.
+      def equivalent?(other : IcebergPartitionSpec) : Bool
+        @fields.map { |f| {f.source_ids, f.transform, f.name} } == other.fields.map { |f| {f.source_ids, f.transform, f.name} }
+      end
+
+      # Deserializes an `IcebergPartitionSpec` from parsed Iceberg JSON: an object, or the
+      # list of fields that format version 1 stores.
       def self.from_json_any(any : JSON::Any) : IcebergPartitionSpec
-        spec_id = any["spec-id"]?.try(&.as_i?) || 0
-        raw_fields = any["fields"]?.try(&.as_a?) || [] of JSON::Any
-        fields = raw_fields.map { |f| PartitionField.from_json_any(f) }
+        any = JSON::Any.new(any.as_h) unless any.as_a?
+        spec_id = any.as_h?.try(&.["spec-id"]?).try(&.as_i?) || 0
+        raw_fields = any.as_a? || any["fields"]?.try(&.as_a?) || [] of JSON::Any
+        fields = raw_fields.map_with_index { |f, i| PartitionField.from_json_any(f, 1000 + i) }
         new(spec_id, fields)
-      rescue ex : KeyError | TypeCastError
+      rescue ex : KeyError | TypeCastError | OverflowError
         raise Arrow::SchemaError.new("Invalid Iceberg partition spec JSON: #{ex.message}")
       end
 

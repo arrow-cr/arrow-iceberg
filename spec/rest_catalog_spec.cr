@@ -334,4 +334,44 @@ describe "Arrow::Iceberg REST Catalog (RestClient + RestServer)" do
       end
     end
   end
+
+  it "trusts the catalog for the current metadata and keeps refs and sort orders" do
+    with_checked_pool do |pool|
+      store = ObjectStore::MemoryObjectStore.new
+      registry = ObjectStore::ObjectStoreRegistry.new
+      registry.register("mem", store)
+      server = Arrow::Iceberg::RestServer.new(store: store, warehouse_uri: "mem://wh")
+      with_http_server(server) do |base_url|
+        client = Arrow::Iceberg::RestClient.new(base_url: base_url, object_stores: registry)
+        client.create_namespace(["ns"])
+        schema = Arrow::Schema.new([Arrow::Field.new("id", Arrow::DataType.int64)])
+        client.create_table(["ns"], "t", schema)
+        batch = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([1_i64], pool: pool)] of Arrow::ColumnArray)
+        snapshot = client.append_batches(["ns"], "t", [batch], pool).metadata.current_snapshot.not_nil!
+        batch.release
+        snapshot.manifest_list.should start_with("mem://wh/ns/t/metadata/")
+
+        # Metadata that was never committed to the catalog, and a hint pointing at it.
+        store.put("wh/ns/t/metadata/v7.metadata.json", "{}".to_slice)
+        store.put("wh/ns/t/metadata/version-hint.text", "7".to_slice)
+        client.open_table(["ns"], "t").snapshots.size.should eq(1)
+
+        post = ->(updates : String) {
+          HTTP::Client.post("#{base_url}/v1/namespaces/ns/tables/t", body: %({"requirements":[],"updates":[#{updates}]}))
+        }
+        post.call(%({"action":"set-snapshot-ref","ref-name":"v1","type":"tag","snapshot-id":#{snapshot.snapshot_id}})).status_code.should eq(200)
+        order = %({"order-id":1,"fields":[{"transform":"identity","source-id":1,"direction":"asc","null-order":"nulls-first"}]})
+        post.call(%({"action":"add-sort-order","sort-order":#{order}},{"action":"set-default-sort-order","sort-order-id":-1})).status_code.should eq(200)
+        post.call(%({"action":"remove-snapshots","snapshot-ids":[#{snapshot.snapshot_id}]})).status_code.should eq(400)
+        post.call(%({"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":5})).status_code.should eq(400)
+        post.call(%({"action":"frobnicate"})).status_code.should eq(400)
+        HTTP::Client.post("#{base_url}/v1/namespaces/ns/tables/t", body: %({"requirements":[{"type":"assert-frob"}],"updates":[]})).status_code.should eq(400)
+
+        meta = client.load_table(["ns"], "t").metadata
+        meta.refs["v1"]["type"].as_s.should eq("tag")
+        meta.extra["default-sort-order-id"].as_i.should eq(1)
+        meta.extra["sort-orders"].as_a.size.should eq(2)
+      end
+    end
+  end
 end

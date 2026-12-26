@@ -1,12 +1,12 @@
 name: arrow-iceberg
-version: 1.0.0
+version: 1.0.1
 authors:
   - Stephen Belanger
 
 description: |
-  Pure-Crystal Apache Iceberg v2 table format (ACID snapshots, Avro manifests,
-  partition & min/max stats pruning, delete files, schema evolution,
-  time-travel, and OpenAPI REST Catalog client & server) under `Arrow::Iceberg`.
+  Apache Iceberg tables (format versions 1, 2, and 3) and REST catalog client and
+  server in pure Crystal: ACID appends, deletes, updates, and merges, schema and
+  partition evolution, branches and tags, time travel, and table maintenance.
 
 dependencies:
   arrow-array:
@@ -29,6 +29,12 @@ dependencies:
     version: ~> 1.0.0
   arrow-avro:
     github: arrow-cr/arrow-avro
+    version: ~> 1.0.0
+  arrow-orc:
+    github: arrow-cr/arrow-orc
+    version: ~> 1.0.0
+  arrow-variant:
+    github: arrow-cr/arrow-variant
     version: ~> 1.0.0
   object-store:
     github: object-store-cr/object-store

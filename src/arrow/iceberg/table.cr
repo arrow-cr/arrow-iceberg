@@ -1,5 +1,6 @@
 require "sync"
 require "uuid"
+require "compress/gzip"
 require "arrow-array"
 require "arrow-predicate"
 require "arrow-stats"
@@ -11,6 +12,13 @@ require "./schema"
 require "./manifest"
 require "./metadata"
 require "./pruning"
+require "./locations"
+require "./file_schema"
+require "./deletes"
+require "./partitioning"
+require "./literals"
+require "./table_cache"
+require "./scan_tasks"
 
 module Arrow
   module Iceberg
@@ -39,7 +47,7 @@ module Arrow
       alias ParallelIcebergStream = Arrow::Dataset::ParallelParquetStream
     {% end %}
 
-    # Planned scan over an Apache Iceberg v2 snapshot's pruned Parquet data files
+    # Planned scan over an Apache Iceberg snapshot's pruned data files
     # and active delete files, executable directly as an `Arrow::BatchStream`.
     #
     # ```
@@ -69,7 +77,7 @@ module Arrow
       # Output `Arrow::Schema` produced by this scan plan (after applying `#projection`).
       getter schema : Arrow::Schema
 
-      # Surviving Parquet data files after partition and column-bounds pruning.
+      # Surviving data files after partition and column-bounds pruning.
       getter active_files : Array(DataFile)
 
       # Active delete files (position and equality deletes) applicable to the snapshot.
@@ -78,7 +86,8 @@ module Arrow
       # Number of data files skipped by partition or min/max bounds pruning.
       getter pruned_files : Int32
 
-      # Optional zero-based column projection indices into `#full_schema`.
+      # Optional zero-based column projection indices into `#full_schema`, `nil` as well if
+      # only parts of nested columns are read.
       getter projection : Array(Int32)?
 
       # Normalized predicates pushed down to Parquet row-group and batch filtering.
@@ -108,14 +117,30 @@ module Arrow
         @meta_cache : ParquetMetaCache? = nil,
         @metrics : Arrow::Stats::ReadMetrics? = nil,
         @bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
+        @iceberg_schema : IcebergSchema? = nil,
+        @table_metadata : IcebergTableMetadata? = nil,
+        @file_reader : FileReader? = nil,
+        metadata_columns : Array(String) = [] of String,
+        @selected : IcebergSchema? = nil,
+        @assigned_deletes : Hash({String, Int64?}, Array(DataFile))? = nil,
+        @restricted : RestrictedView? = nil,
       )
-        @predicates = Arrow::Predicate.normalize_for_schema(predicates.to_a, @full_schema)
-        @schema = if proj = @projection
+        filterable = @iceberg_schema.try(&.filter_schema) || @full_schema
+        @predicates = predicates.map { |predicate| Literals.normalize(predicate, filterable) }.to_a
+        @metadata_fields = metadata_columns.map { |name| MetadataColumns.field(name) }
+        @schema = if selected = @selected
+                    selected.to_arrow_schema
+                  elsif proj = @projection
                     @full_schema.project(proj)
                   else
                     @full_schema
                   end
+        unless @metadata_fields.empty?
+          @schema = Arrow::Schema.new(@schema.fields + @metadata_fields.map(&.to_arrow_field))
+        end
       end
+
+      @metadata_fields : Array(IcebergField)
 
       # Returns `#predicates` typed as `Array(Arrow::Parquet::RowGroupPredicate)` for Parquet pushdown.
       def parquet_predicates : Array(Arrow::Parquet::RowGroupPredicate)
@@ -155,58 +180,37 @@ module Arrow
           return EmptyBatchStream.new(@schema)
         end
 
-        pos_files = @delete_files.select(&.position_deletes?)
-        pos_deletes : Hash(String, Array(Int64))? = if pos_files.empty?
-          nil
-        else
-          del_paths = pos_files.map do |df|
-            {IcebergTable.resolve_store_path(@table_path, df.file_path), df.file_size_in_bytes}
-          end
-          loaded = Arrow::Dataset::PositionalDeletes.load_parquet_delete_files(
-            @store,
-            del_paths,
-            pool: pool,
-            meta_cache: @meta_cache,
-          )
-          loaded.empty? ? nil : loaded
+        ischema = @iceberg_schema || IcebergSchema.from_arrow_schema(@full_schema)
+        fields = @selected.try(&.fields) || @projection.try(&.map { |i| ischema.fields[i] }) || ischema.fields
+        schema, limit = @schema, @limit
+        if restricted = @restricted
+          wanted = fields
+          fields = restricted.read_fields(wanted)
+          schema = Arrow::Schema.new((fields + @metadata_fields).map(&.to_arrow_field))
+          limit = nil if restricted.condition
         end
+        reader = @file_reader || FileReader.new(@store, Locations.new(@store, @table_path, @table_path), nil, @meta_cache || ParquetMetaCache.new)
+        deletes = Boundary.guard("delete file") { DeleteIndex.new(reader, @delete_files, @table_metadata, pool, @limit ? nil : @active_files, @assigned_deletes) }
 
-        tasks = Array(Arrow::Dataset::ParquetFileTask).new(@active_files.size)
-        @active_files.each do |df|
-          full_path = IcebergTable.resolve_store_path(@table_path, df.file_path)
-          file_deletes = if pd = pos_deletes
-                           pd[df.file_path]? || pd[full_path]? || pd[::File.basename(df.file_path)]?
-                         else
-                           nil
-                         end
-          tasks << Arrow::Dataset::ParquetFileTask.new(
-            path: full_path,
-            size: df.file_size_in_bytes,
-            row_count: df.record_count > 0_i64 ? df.record_count : nil,
-            deleted_positions: file_deletes,
-          )
+        # Predicates may refer to columns outside of the projection, which are not scanned;
+        # those only prune whole files.
+        scanned = @predicates.select(&.referenced_columns.all? { |name| schema.index_of?(name) })
+        stream = Boundary.guard("data file") do
+          reader.open(
+            @active_files,
+            fields + @metadata_fields,
+            schema,
+            pool,
+            predicates: scanned,
+            limit: limit,
+            parallel: parallel,
+            cancellation: cancellation,
+            metrics: eff_metrics,
+            bloom_cache: eff_bloom,
+          ) { |file| deletes.positions(file) }
         end
-
-        Arrow::Dataset::ParquetScanPlan.new(
-          store: @store,
-          full_schema: @full_schema,
-          files: tasks,
-          pruned_files: @pruned_files,
-          projection: @projection,
-          predicates: @predicates,
-          limit: @limit,
-          meta_cache: @meta_cache,
-          bloom_cache: eff_bloom,
-          metrics: eff_metrics,
-          delete_mode: Arrow::Dataset::DeleteMode::SelectionVector,
-          label: "IcebergScan",
-        ).open_stream(
-          pool: pool,
-          cancellation: cancellation,
-          parallel: parallel,
-          metrics: eff_metrics,
-          bloom_cache: eff_bloom,
-        )
+        return stream unless restricted && wanted
+        RestrictedStream.new(stream, restricted, fields, wanted, @schema, @limit, pool)
       end
 
       def describe(io : IO) : Nil
@@ -214,12 +218,15 @@ module Arrow
         parts = ["IcebergScan: #{@table_path.inspect} snapshot=#{snap_label} files=#{@active_files.size}"]
         parts << "pruned_files=#{@pruned_files}" if @pruned_files > 0
         parts << "delete_files=#{@delete_files.size}" unless @delete_files.empty?
-        if proj = @projection
+        if selected = @selected
+          parts << "projection=[#{selected.to_arrow_schema.fields.join(", ")}]"
+        elsif proj = @projection
           parts << "projection=[#{proj.map { |i| @full_schema[i].name }.join(", ")}]"
         end
         if lim = @limit
           parts << "limit=#{lim}"
         end
+        parts << "restricted" if @restricted
         io << parts.join(' ')
       end
 
@@ -228,7 +235,7 @@ module Arrow
       end
     end
 
-    # Arrow-native Apache Iceberg v2 table backed by any `::ObjectStore`.
+    # Arrow-native Apache Iceberg table (format versions 1 to 3) backed by any `::ObjectStore`.
     #
     # Implements `Arrow::Dataset::WritableTable` and `Arrow::Dataset::VersionedTable`,
     # supporting ACID OCC snapshot commits, data & position-delete file tracking,
@@ -272,34 +279,54 @@ module Arrow
       getter pinned_as_of_timestamp_ms : Int64?
 
       # Shared `ParquetMetaCache` reused across scans and time-travel views of this table.
-      getter parquet_meta_cache : ParquetMetaCache
+      def parquet_meta_cache : ParquetMetaCache
+        @cache.parquet
+      end
 
-      @snapshot_files_mutex : Sync::RWLock
-      @snapshot_data_cache : Hash({Int64, String}, Array(DataFile))
-      @snapshot_delete_cache : Hash({Int64, String}, Array(DataFile))
-      @manifest_list_cache : Hash({Int64, String}, Array(ManifestFile))
-
-      # Creates a new Apache Iceberg v2 table at `table_path` and commits
+      # Creates a new Apache Iceberg table at `table_path` and commits
       # `metadata/v1.metadata.json` atomically via `put_if_absent`.
       #
       # ```
       # spec = Arrow::Iceberg::IcebergPartitionSpec.identity(schema, ["region"])
       # table = Arrow::Iceberg::IcebergTable.create(store, "warehouse/events", schema, partition_spec: spec)
       # ```
+      #
+      # `format_version` may be `1`, `2`, or `3`. Version 3 adds nanosecond timestamps,
+      # deletion vectors, row lineage, and column defaults, but fewer readers support it.
       def self.create(
         store : ::ObjectStore,
         table_path : String,
         schema : Arrow::Schema,
         partition_spec : IcebergPartitionSpec? = nil,
         properties : Hash(String, String) = {} of String => String,
+        location : String? = nil,
+        format_version : Int32 = 2,
       ) : IcebergTable
         clean_path = table_path.rstrip('/')
-        iceberg_schema = IcebergSchema.from_arrow_schema(schema, schema_id: 0, starting_field_id: 1)
+        meta = initial_metadata(store, clean_path, schema, partition_spec, properties, location, format_version)
+        commit_metadata(store, clean_path, meta)
+        new(store, clean_path, meta, nil, nil)
+      end
+
+      # Metadata of a new table without data.
+      protected def self.initial_metadata(
+        store : ::ObjectStore,
+        table_path : String,
+        schema : Arrow::Schema,
+        partition_spec : IcebergPartitionSpec?,
+        properties : Hash(String, String),
+        location : String?,
+        format_version : Int32,
+      ) : IcebergTableMetadata
+        unless IcebergTableMetadata::FORMAT_VERSIONS.includes?(format_version)
+          raise ArgumentError.new("Unsupported Iceberg format version #{format_version}")
+        end
+        iceberg_schema = IcebergSchema.from_arrow_schema(schema, schema_id: 0, starting_field_id: 1, format_version: format_version)
         spec = partition_spec || IcebergPartitionSpec.unpartitioned(0)
 
-        meta = IcebergTableMetadata.new(
+        IcebergTableMetadata.new(
           table_uuid: UUID.random.to_s,
-          location: clean_path,
+          location: location.try(&.rstrip('/')) || Locations.default(store, table_path),
           schemas: [iceberg_schema],
           current_schema_id: iceberg_schema.schema_id,
           partition_specs: [spec],
@@ -310,16 +337,13 @@ module Arrow
           last_partition_id: spec.max_field_id,
           current_snapshot_id: nil,
           snapshots: [] of IcebergSnapshot,
-          format_version: 2,
+          format_version: format_version,
           metadata_version: 1,
           properties: properties.dup,
         )
-
-        commit_metadata(store, clean_path, meta)
-        new(store, clean_path, meta, nil, nil)
       end
 
-      # Opens an existing Apache Iceberg v2 table at `table_path`, optionally
+      # Opens an existing Apache Iceberg table at `table_path`, optionally
       # pinned to `snapshot_id` or `as_of_timestamp_ms` for time-travel reads.
       #
       # ```
@@ -333,9 +357,9 @@ module Arrow
         as_of_timestamp_ms : Int64? = nil,
       ) : IcebergTable
         clean_path = table_path.rstrip('/')
-        meta = load_latest_metadata(store, clean_path)
+        meta, meta_path = load_latest_metadata_file(store, clean_path)
         resolved_sid = snapshot_id || (as_of_timestamp_ms ? meta.snapshot_as_of(as_of_timestamp_ms).try(&.snapshot_id) : nil)
-        new(store, clean_path, meta, resolved_sid, as_of_timestamp_ms)
+        new(store, clean_path, meta, resolved_sid, as_of_timestamp_ms).with_metadata_path(meta_path)
       end
 
       # Opens an Iceberg table from an explicit metadata JSON file path (e.g.
@@ -348,14 +372,29 @@ module Arrow
         as_of_timestamp_ms : Int64? = nil,
       ) : IcebergTable
         clean_path = table_path.rstrip('/')
-        raw = store.get(metadata_path)
-        ver = extract_metadata_version(metadata_path)
-        meta = IcebergTableMetadata.from_json_string(String.new(raw), metadata_version: ver)
+        raw = Boundary.guard("metadata file #{metadata_path.inspect}") { store.get(metadata_path) }
+        meta = parse_metadata(raw, extract_metadata_version(metadata_path))
         resolved_sid = snapshot_id || (as_of_timestamp_ms ? meta.snapshot_as_of(as_of_timestamp_ms).try(&.snapshot_id) : nil)
-        new(store, clean_path, meta, resolved_sid, as_of_timestamp_ms)
+        new(store, clean_path, meta, resolved_sid, as_of_timestamp_ms).with_metadata_path(metadata_path, catalog: true)
       end
 
-      # Opens an existing Apache Iceberg v2 table at `table_path` in `store`,
+      # :nodoc:
+      # Opens a table whose metadata `source` manages: the catalog's own commit protocol is
+      # used to change it.
+      def self.open_managed(
+        store : ::ObjectStore,
+        table_path : String,
+        metadata : IcebergTableMetadata,
+        metadata_path : String?,
+        source : MetadataSource,
+        snapshot_id : Int64? = nil,
+        as_of_timestamp_ms : Int64? = nil,
+      ) : IcebergTable
+        resolved_sid = snapshot_id || (as_of_timestamp_ms ? metadata.snapshot_as_of(as_of_timestamp_ms).try(&.snapshot_id) : nil)
+        new(store, table_path.rstrip('/'), metadata, resolved_sid, as_of_timestamp_ms).managed_by(source, metadata_path)
+      end
+
+      # Opens an existing Apache Iceberg table at `table_path` in `store`,
       # optionally pinned to `snapshot_id` or `as_of_timestamp_ms` for time-travel reads.
       #
       # ```
@@ -368,14 +407,9 @@ module Arrow
         as_of_timestamp_ms : Int64? = nil,
       )
         @table_path = table_path.rstrip('/')
-        @metadata = IcebergTable.load_latest_metadata(@store, @table_path)
+        @metadata, @metadata_path = IcebergTable.load_latest_metadata_file(@store, @table_path)
         @pinned_snapshot_id = snapshot_id || (as_of_timestamp_ms ? @metadata.snapshot_as_of(as_of_timestamp_ms).try(&.snapshot_id) : nil)
         @pinned_as_of_timestamp_ms = as_of_timestamp_ms
-        @snapshot_files_mutex = Sync::RWLock.new
-        @snapshot_data_cache = Hash({Int64, String}, Array(DataFile)).new
-        @snapshot_delete_cache = Hash({Int64, String}, Array(DataFile)).new
-        @manifest_list_cache = Hash({Int64, String}, Array(ManifestFile)).new
-        @parquet_meta_cache = ParquetMetaCache.new
       end
 
       protected def initialize(
@@ -384,12 +418,66 @@ module Arrow
         @metadata : IcebergTableMetadata,
         @pinned_snapshot_id : Int64?,
         @pinned_as_of_timestamp_ms : Int64?,
-        @snapshot_files_mutex : Sync::RWLock = Sync::RWLock.new,
-        @snapshot_data_cache : Hash({Int64, String}, Array(DataFile)) = Hash({Int64, String}, Array(DataFile)).new,
-        @snapshot_delete_cache : Hash({Int64, String}, Array(DataFile)) = Hash({Int64, String}, Array(DataFile)).new,
-        @manifest_list_cache : Hash({Int64, String}, Array(ManifestFile)) = Hash({Int64, String}, Array(ManifestFile)).new,
-        @parquet_meta_cache : ParquetMetaCache = ParquetMetaCache.new,
+        @cache : TableCache = TableCache.new,
       )
+      end
+
+      protected getter cache : TableCache = TableCache.new
+      # Catalog that manages the metadata, if any.
+      @source : MetadataSource? = nil
+
+      # File `@metadata` was read from, if known.
+      @metadata_path : String? = nil
+      # Whether this is the working copy of a single operation.
+      protected property? private_copy : Bool = false
+      @adopt_lock : Sync::Mutex = Sync::Mutex.new
+      # Whether `@metadata_path` was given by a catalog, which then decides what is current.
+      @catalog_managed = false
+      @file_reader : FileReader? = nil
+
+      # What the catalog lets readers see of this table. Scans obey it.
+      def read_restrictions : ReadRestrictions
+        @source.try(&.read_restrictions) || ReadRestrictions.new
+      end
+
+      # :nodoc:
+      # Raises `Arrow::Error` if not all rows may be read as they are.
+      def check_unrestricted : Nil
+        return if read_restrictions.empty?
+        raise Arrow::Error.new("Cannot choose rows of Iceberg table #{@table_path.inspect} by their values, as the catalog restricts what may be read of it")
+      end
+
+      private def restricted_view(schema : IcebergSchema) : RestrictedView?
+        restrictions = read_restrictions
+        RestrictedView.new(restrictions, schema) unless restrictions.empty?
+      end
+
+      # `predicates` for finding the files of a scan that `restricted` limits.
+      private def restrict(predicates : Array(Arrow::Predicate), restricted : RestrictedView?, schema : IcebergSchema) : Array(Arrow::Predicate)
+        return predicates unless restricted
+        found = restricted.visible(predicates)
+        restricted.pruning.try { |filter| found << Literals.normalize(filter, schema.filter_schema) }
+        found
+      end
+
+      protected def with_metadata_path(path : String?, catalog : Bool = false) : self
+        @metadata_path = path
+        @catalog_managed = catalog && !IcebergTable.versioned_metadata?(path)
+        self
+      end
+
+      protected def managed_by(@source : MetadataSource, @metadata_path : String?) : self
+        self
+      end
+
+      # View of this table pinned to a snapshot, sharing its caches.
+      private def view(snapshot_id : Int64?, timestamp_ms : Int64?) : self
+        table = IcebergTable.new(@store, @table_path, @metadata, snapshot_id, timestamp_ms, @cache)
+        if source = @source
+          table.managed_by(source, @metadata_path)
+        else
+          table.with_metadata_path(@metadata_path, catalog: @catalog_managed)
+        end
       end
 
       def pinned? : Bool
@@ -408,36 +496,27 @@ module Arrow
       # batches.each(&.release)
       # ```
       def at_snapshot(snapshot_id : Int64) : self
-        IcebergTable.new(
-          @store,
-          @table_path,
-          @metadata,
-          snapshot_id,
-          nil,
-          @snapshot_files_mutex,
-          @snapshot_data_cache,
-          @snapshot_delete_cache,
-          @manifest_list_cache,
-          @parquet_meta_cache,
-        )
+        unless @metadata.snapshot_by_id(snapshot_id)
+          raise NotFoundError.new("Iceberg table #{@table_path.inspect} has no snapshot #{snapshot_id}", status_code: 404)
+        end
+        view(snapshot_id, nil)
       end
 
       # Returns a time-travel view pinned to the latest snapshot at or before `timestamp_ms`,
       # sharing all table caches.
       def as_of(timestamp_ms : Int64) : self
         resolved_sid = @metadata.snapshot_as_of(timestamp_ms).try(&.snapshot_id)
-        IcebergTable.new(
-          @store,
-          @table_path,
-          @metadata,
-          resolved_sid,
-          timestamp_ms,
-          @snapshot_files_mutex,
-          @snapshot_data_cache,
-          @snapshot_delete_cache,
-          @manifest_list_cache,
-          @parquet_meta_cache,
-        )
+        view(resolved_sid, timestamp_ms)
+      end
+
+      # Returns a view pinned to the snapshot that the branch or tag `name` points to.
+      #
+      # ```
+      # table.at_ref("audit").read_batches(pool: pool)
+      # ```
+      def at_ref(name : String) : self
+        ref = @metadata.reference(name) || raise NotFoundError.new("Iceberg table #{@table_path.inspect} has no branch or tag #{name.inspect}", status_code: 404)
+        at_snapshot(ref.snapshot_id)
       end
 
       # Returns chronological snapshot descriptors (`Arrow::Dataset::SnapshotInfo`)
@@ -457,38 +536,31 @@ module Arrow
       # Skips re-parsing the immutable metadata JSON when `version-hint.text` still
       # points to the currently loaded metadata version (unless `force: true`).
       def refresh(force : Bool = false) : IcebergTableMetadata
-        unless force
-          hint = IcebergTable.version_hint_path(@table_path)
-          if raw_hint = @store.get_if_exists(hint)
-            if ver = String.new(raw_hint).strip.to_i?
-              return @metadata if ver == @metadata.metadata_version
-            end
+        if source = @source
+          return adopt(*source.load, force: true)
+        end
+        return @metadata if @catalog_managed
+        if (path = @metadata_path) && IcebergTable.versioned_metadata?(path)
+          version, newer = IcebergTable.newest_version_from(@store, @table_path, @metadata.metadata_version, path)
+          return @metadata if !force && newer == path
+          path = newer
+          if path && (raw = Boundary.guard("metadata file #{path.inspect}") { @store.get_if_exists(path) })
+            return adopt(IcebergTable.parse_metadata(raw, version, @metadata), path)
           end
         end
-        @metadata = IcebergTable.load_latest_metadata(@store, @table_path, bypass_hint: force)
-        @metadata
+        # Not necessarily newer: the metadata may have been restored from a backup.
+        adopt(*IcebergTable.load_latest_metadata_file(@store, @table_path), force: true)
       end
 
       def schema : Arrow::Schema
-        if pinned?
-          if snap = snapshot(@pinned_snapshot_id, @pinned_as_of_timestamp_ms)
-            if ischema = @metadata.schema_by_id(snap.schema_id)
-              return ischema.to_arrow_schema
-            end
-          end
-        end
-        @metadata.current_schema.to_arrow_schema
+        iceberg_schema.to_arrow_schema
       end
 
       # Returns the active `IcebergSchema` for the pinned snapshot (if time-traveling)
       # or the table's current schema.
       def iceberg_schema : IcebergSchema
-        if pinned?
-          if snap = snapshot(@pinned_snapshot_id, @pinned_as_of_timestamp_ms)
-            if ischema = @metadata.schema_by_id(snap.schema_id)
-              return ischema
-            end
-          end
+        if pinned? && (snap = snapshot(@pinned_snapshot_id, @pinned_as_of_timestamp_ms))
+          return @metadata.schema_of(snap)
         end
         @metadata.current_schema
       end
@@ -517,374 +589,6 @@ module Arrow
         end
       end
 
-      # Writes `batches` to a Parquet data file, computes Iceberg column bounds,
-      # commits a new Avro manifest + manifest list + `v<N+1>.metadata.json` via OCC
-      # (`put_if_absent` with `Arrow::Dataset::OCC.retry`), and updates
-      # `metadata/version-hint.text`. Does not consume ownership of `batches`.
-      #
-      # Conforms to `Arrow::Dataset::WritableTable#append`, returning the committed
-      # snapshot ID (`Int64`). Call `#append_snapshot` to obtain the full `IcebergSnapshot`.
-      def append(
-        batches : Array(Arrow::RecordBatch),
-        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
-        partition_values : Hash(String, String) = {} of String => String,
-        timestamp_ms : Int64? = nil,
-        options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
-        max_retries : Int32 = 5,
-      ) : Int64
-        append_snapshot(
-          batches,
-          pool: pool,
-          partition_values: partition_values,
-          timestamp_ms: timestamp_ms,
-          options: options,
-          max_retries: max_retries,
-        ).snapshot_id
-      end
-
-      # Writes `batches` to a Parquet data file, computes Iceberg column bounds,
-      # commits a new Avro manifest + manifest list + `v<N+1>.metadata.json` via OCC
-      # (`put_if_absent` with `Arrow::Dataset::OCC.retry`), and returns the full
-      # committed `IcebergSnapshot`.
-      #
-      # See `#append` for the `Arrow::Dataset::WritableTable` overload returning
-      # only the snapshot ID (`Int64`).
-      def append_snapshot(
-        batches : Array(Arrow::RecordBatch),
-        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
-        partition_values : Hash(String, String) = {} of String => String,
-        timestamp_ms : Int64? = nil,
-        options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
-        max_retries : Int32 = 5,
-      ) : IcebergSnapshot
-        ensure_writable!
-        refresh
-        data_file = IcebergTable.stage_data_file(
-          @store,
-          @table_path,
-          @metadata,
-          batches,
-          pool: pool,
-          partition_values: partition_values,
-          options: options,
-        )
-
-        Arrow::Dataset::OCC.retry(max_retries: max_retries) do |attempt|
-          refresh(force: true) if attempt > 0
-          p_manifests = parent_manifests(@metadata.current_snapshot)
-          new_snap, manifests = IcebergTable.stage_append_snapshot(
-            @store,
-            @table_path,
-            @metadata,
-            data_file,
-            p_manifests,
-            timestamp_ms: timestamp_ms,
-          )
-          commit_snapshot(new_snap)
-          @snapshot_files_mutex.write { @manifest_list_cache[{new_snap.snapshot_id, new_snap.manifest_list}] = manifests }
-          new_snap
-        end
-      end
-
-      # Commits an ACID delete manifest rewrite marking `file_paths` as `Deleted`
-      # in a new snapshot while leaving all historical snapshots intact for time-travel.
-      def delete_files(
-        file_paths : Array(String),
-        timestamp_ms : Int64? = nil,
-        max_retries : Int32 = 5,
-      ) : IcebergSnapshot
-        ensure_writable!
-        targets = file_paths.to_set
-
-        Arrow::Dataset::OCC.retry(max_retries: max_retries) do |attempt|
-          refresh(force: attempt > 0)
-          parent_snap = @metadata.current_snapshot || raise Arrow::Error.new("Cannot delete files from Iceberg table #{@table_path.inspect} with no snapshots")
-
-          current_active, _ = load_files_for_snapshot(parent_snap)
-          to_delete = current_active.select do |df|
-            targets.includes?(df.file_path) ||
-              targets.includes?(resolve_path(df.file_path)) ||
-              targets.includes?(::File.basename(df.file_path))
-          end
-
-          if to_delete.empty?
-            raise Arrow::Error.new("No active data files matched for deletion: #{file_paths.inspect}")
-          end
-
-          new_seq = @metadata.last_sequence_number + 1_i64
-          snap_ts = timestamp_ms || Time.utc.to_unix_ms
-          snap_id = IcebergTable.next_snapshot_id(@metadata, snap_ts)
-          cur_schema = @metadata.current_schema
-          spec = @metadata.default_partition_spec
-
-          deleted_paths = to_delete.map(&.file_path).to_set
-          new_manifests = [] of ManifestFile
-          rewritten_idx = 0
-
-          parent_manifests(parent_snap).each do |pmf|
-            if pmf.deletes?
-              new_manifests << pmf
-              next
-            end
-
-            raw_manifest = @store.get(resolve_path(pmf.manifest_path))
-            old_entries = ManifestFile.parse_entries(raw_manifest, cur_schema)
-            touches_target = old_entries.any? do |e|
-              !e.status.deleted? && deleted_paths.includes?(e.data_file.file_path)
-            end
-
-            if touches_target
-              rewritten_entries = [] of ManifestEntry
-              old_entries.each do |e|
-                next if e.status.deleted?
-                if deleted_paths.includes?(e.data_file.file_path)
-                  rewritten_entries << ManifestEntry.new(
-                    status: ManifestEntryStatus::Deleted,
-                    snapshot_id: snap_id,
-                    data_file: e.data_file,
-                    sequence_number: e.sequence_number,
-                  )
-                else
-                  rewritten_entries << ManifestEntry.new(
-                    status: ManifestEntryStatus::Existing,
-                    snapshot_id: e.snapshot_id,
-                    data_file: e.data_file,
-                    sequence_number: e.sequence_number,
-                  )
-                end
-              end
-
-              mf_spec = @metadata.partition_spec_by_id(pmf.partition_spec_id) || spec
-              manifest_rel_path = "metadata/snap-#{snap_id}-m#{rewritten_idx}.avro"
-              rewritten_idx += 1
-              mf, manifest_avro = ManifestFile.build_avro(
-                manifest_path: manifest_rel_path,
-                iceberg_schema: cur_schema,
-                partition_spec: mf_spec,
-                sequence_number: new_seq,
-                snapshot_id: snap_id,
-                entries: rewritten_entries,
-                content: pmf.content,
-              )
-              @store.put(resolve_path(manifest_rel_path), manifest_avro)
-              new_manifests << mf
-            else
-              new_manifests << pmf
-            end
-          end
-
-          manifest_list_rel_path = "metadata/snap-#{snap_id}-manifest-list.avro"
-          mlist_avro = ManifestList.new(new_manifests).to_avro_ocf(
-            snapshot_id: snap_id,
-            parent_snapshot_id: parent_snap.snapshot_id,
-            sequence_number: new_seq,
-          )
-          @store.put(resolve_path(manifest_list_rel_path), mlist_avro)
-
-          deleted_records = to_delete.sum(&.record_count)
-          prev_total_records = parent_snap.summary["total-records"]?.try(&.to_i64?) || 0_i64
-          prev_total_files = parent_snap.summary["total-data-files"]?.try(&.to_i64?) || 0_i64
-
-          summary = {
-            "operation"          => "delete",
-            "deleted-data-files" => to_delete.size.to_s,
-            "deleted-records"    => deleted_records.to_s,
-            "total-data-files"   => Math.max(0_i64, prev_total_files - to_delete.size.to_i64).to_s,
-            "total-records"      => Math.max(0_i64, prev_total_records - deleted_records).to_s,
-          }
-
-          new_snap = IcebergSnapshot.new(
-            snapshot_id: snap_id,
-            parent_snapshot_id: parent_snap.snapshot_id,
-            sequence_number: new_seq,
-            timestamp_ms: snap_ts,
-            manifest_list: manifest_list_rel_path,
-            summary: summary,
-            schema_id: @metadata.current_schema_id,
-          )
-
-          commit_snapshot(new_snap)
-          @snapshot_files_mutex.write { @manifest_list_cache[{snap_id, manifest_list_rel_path}] = new_manifests }
-          new_snap
-        end
-      end
-
-      # Registers a position-delete or equality-delete `DataFile` in a new Iceberg v2
-      # delete manifest (`content = 1`) and commits a new snapshot via OCC.
-      def add_delete_file(
-        delete_file : DataFile,
-        timestamp_ms : Int64? = nil,
-        max_retries : Int32 = 5,
-      ) : IcebergSnapshot
-        ensure_writable!
-        if delete_file.data?
-          raise ArgumentError.new("Expected a position-delete (content=1) or equality-delete (content=2) DataFile")
-        end
-
-        Arrow::Dataset::OCC.retry(max_retries: max_retries) do |attempt|
-          refresh(force: attempt > 0)
-          cur_schema = @metadata.current_schema
-          spec = @metadata.default_partition_spec
-          new_seq = @metadata.last_sequence_number + 1_i64
-          snap_ts = timestamp_ms || Time.utc.to_unix_ms
-          snap_id = IcebergTable.next_snapshot_id(@metadata, snap_ts)
-          parent_snap = @metadata.current_snapshot
-
-          entry = ManifestEntry.new(
-            status: ManifestEntryStatus::Added,
-            snapshot_id: snap_id,
-            data_file: delete_file,
-            sequence_number: new_seq,
-          )
-
-          manifest_rel_path = "metadata/snap-#{snap_id}-d0.avro"
-          mf, manifest_avro = ManifestFile.build_avro(
-            manifest_path: manifest_rel_path,
-            iceberg_schema: cur_schema,
-            partition_spec: spec,
-            sequence_number: new_seq,
-            snapshot_id: snap_id,
-            entries: [entry],
-            content: ManifestFile::CONTENT_DELETES,
-          )
-          @store.put(resolve_path(manifest_rel_path), manifest_avro)
-
-          manifests = parent_manifests(parent_snap)
-          manifests << mf
-
-          manifest_list_rel_path = "metadata/snap-#{snap_id}-manifest-list.avro"
-          mlist_avro = ManifestList.new(manifests).to_avro_ocf(
-            snapshot_id: snap_id,
-            parent_snapshot_id: parent_snap.try(&.snapshot_id),
-            sequence_number: new_seq,
-          )
-          @store.put(resolve_path(manifest_list_rel_path), mlist_avro)
-
-          prev_total_deletes = parent_snap.try(&.summary["total-delete-files"]?.try(&.to_i64?)) || 0_i64
-          summary = {
-            "operation"              => "overwrite",
-            "added-delete-files"     => "1",
-            "added-position-deletes" => (delete_file.position_deletes? ? delete_file.record_count.to_s : "0"),
-            "added-equality-deletes" => (delete_file.equality_deletes? ? delete_file.record_count.to_s : "0"),
-            "total-delete-files"     => (prev_total_deletes + 1_i64).to_s,
-          }
-
-          new_snap = IcebergSnapshot.new(
-            snapshot_id: snap_id,
-            parent_snapshot_id: parent_snap.try(&.snapshot_id),
-            sequence_number: new_seq,
-            timestamp_ms: snap_ts,
-            manifest_list: manifest_list_rel_path,
-            summary: summary,
-            schema_id: cur_schema.schema_id,
-          )
-
-          commit_snapshot(new_snap)
-          @snapshot_files_mutex.write { @manifest_list_cache[{snap_id, manifest_list_rel_path}] = manifests }
-          new_snap
-        end
-      end
-
-      # Writes an Apache Iceberg v2 position-delete Parquet file (`file_path`, `pos`)
-      # for the given `{data_file_path => [row_positions]}` mapping and commits a
-      # delete manifest (`content = 1`) in a new snapshot.
-      #
-      # ```
-      # data_path = table.active_files.first.file_path
-      # table.write_position_deletes({data_path => [0_i64, 2_i64]}, pool: pool)
-      # ```
-      def write_position_deletes(
-        deletes : Hash(String, Array(Int64)),
-        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
-        timestamp_ms : Int64? = nil,
-        options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
-        max_retries : Int32 = 5,
-      ) : IcebergSnapshot
-        ensure_writable!
-        rel_path = "data/pos-delete-#{UUID.random}.parquet"
-        written_bytes, deleted_rows = Arrow::Dataset::PositionalDeletes.write_parquet_delete_file(
-          @store,
-          resolve_path(rel_path),
-          deletes,
-          pool: pool,
-          options: options,
-        )
-
-        df = DataFile.new(
-          file_path: rel_path,
-          record_count: deleted_rows,
-          file_size_in_bytes: written_bytes,
-          file_format: "PARQUET",
-          content: DataFile::CONTENT_POSITION_DELETES,
-        )
-        add_delete_file(df, timestamp_ms: timestamp_ms, max_retries: max_retries)
-      end
-
-      # Evolves the table schema to `new_schema`, preserving existing column field IDs
-      # and assigning new IDs to added columns, committing `v<N+1>.metadata.json` via OCC.
-      #
-      # ```
-      # new_schema = Arrow::Schema.new(table.schema.fields + [
-      #   Arrow::Field.new("notes", Arrow::DataType.utf8_view, nullable: true),
-      # ])
-      # table.evolve_schema(new_schema)
-      # ```
-      def evolve_schema(
-        new_schema : Arrow::Schema,
-        max_retries : Int32 = 5,
-      ) : IcebergTableMetadata
-        ensure_writable!
-        Arrow::Dataset::OCC.retry(max_retries: max_retries) do |attempt|
-          refresh(force: attempt > 0)
-          cur_schema = @metadata.current_schema
-          next_schema_id = (@metadata.schemas.max_of?(&.schema_id) || 0) + 1
-          evolved, new_last_col_id = cur_schema.evolve(new_schema, next_schema_id, @metadata.last_column_id)
-
-          schemas = @metadata.schemas.dup
-          schemas << evolved
-
-          updated = IcebergTableMetadata.new(
-            table_uuid: @metadata.table_uuid,
-            location: @metadata.location,
-            schemas: schemas,
-            current_schema_id: evolved.schema_id,
-            partition_specs: @metadata.partition_specs.dup,
-            default_spec_id: @metadata.default_spec_id,
-            last_sequence_number: @metadata.last_sequence_number,
-            last_updated_ms: Time.utc.to_unix_ms,
-            last_column_id: new_last_col_id,
-            last_partition_id: @metadata.last_partition_id,
-            current_snapshot_id: @metadata.current_snapshot_id,
-            snapshots: @metadata.snapshots.dup,
-            format_version: 2,
-            metadata_version: @metadata.metadata_version + 1,
-            properties: @metadata.properties.dup,
-          )
-
-          IcebergTable.commit_metadata(@store, @table_path, updated)
-          @metadata = updated
-        end
-      end
-
-      # Convenience wrapper over `#evolve_schema` that appends a single column.
-      def add_column(
-        name : String,
-        data_type : Arrow::DataType,
-        nullable : Bool = true,
-        doc : String? = nil,
-        max_retries : Int32 = 5,
-      ) : IcebergTableMetadata
-        ensure_writable!
-        Arrow::Dataset::OCC.retry(max_retries: max_retries) do |attempt|
-          refresh(force: attempt > 0)
-          cur_arrow = @metadata.current_schema.to_arrow_schema
-          meta = doc ? {"doc" => doc} : nil
-          fields = cur_arrow.fields.dup
-          fields << Arrow::Field.new(name, data_type, nullable: nullable, metadata: meta)
-          evolve_schema(Arrow::Schema.new(fields), max_retries: 0)
-        end
-      end
-
       # Returns active data `DataFile`s for `snapshot_id` (or `as_of_timestamp_ms`, or
       # pinned/current snapshot) after applying partition pruning and min/max bounds pruning.
       def active_files(
@@ -899,10 +603,10 @@ module Arrow
         pred_list = predicates.to_a
         return all_files.dup if pred_list.empty?
 
-        ischema = @metadata.schema_by_id(snap.schema_id) || @metadata.current_schema
-        norm_preds = Arrow::Predicate.normalize_for_schema(pred_list, ischema.to_arrow_schema)
-        spec = @metadata.default_partition_spec
-        all_files.reject { |df| FilePruner.can_prune?(df, ischema, spec, norm_preds) }
+        ischema = @metadata.schema_of(snap)
+        types = types_unlike(ischema)
+        norm_preds = pred_list.map { |predicate| Literals.normalize(predicate, ischema.filter_schema) }
+        all_files.reject { |df| FilePruner.can_prune?(df, ischema, spec_of(df), norm_preds, types) }
       end
 
       # Returns active delete `DataFile`s (position & equality deletes) for the given
@@ -927,6 +631,12 @@ module Arrow
       # )
       # puts plan.describe
       # ```
+      #
+      # `columns` and predicates may name fields of structs, such as `"address.city"`, and
+      # `columns` also parts of lists and maps. The result then has only these parts of their
+      # columns.
+      #
+      # `metadata_columns` appends columns such as `MetadataColumns::ROW_ID` to the result.
       def plan_scan(
         projection : Array(Int32)? = nil,
         predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
@@ -934,62 +644,197 @@ module Arrow
         columns : Array(String)? = nil,
         metrics : Arrow::Stats::ReadMetrics? = nil,
         bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
+        metadata_columns : Array(String) = [] of String,
       ) : ScanPlan
-        refresh unless pinned?
+        unless private_copy?
+          copy = settled
+          return copy.plan_scan(projection, predicates, limit, columns, metrics, bloom_cache, metadata_columns)
+        end
 
         snap = snapshot
+        if snap.nil? && (sid = @pinned_snapshot_id)
+          raise NotFoundError.new("Iceberg table #{@table_path.inspect} has no snapshot #{sid}", status_code: 404)
+        end
         scan_schema = schema
         ischema = iceberg_schema
-        spec = @metadata.default_partition_spec
 
-        resolved_proj = resolve_projection(projection, columns)
-        norm_preds = Arrow::Predicate.normalize_for_schema(predicates, scan_schema)
+        if projection.nil? && columns && columns.any? { |name| scan_schema.index_of?(name).nil? }
+          selected = ischema.select(columns)
+        else
+          resolved_proj = resolve_projection(projection, columns)
+        end
+        restricted = restricted_view(ischema)
+        norm_preds = restrict(predicates.map { |predicate| Literals.normalize(predicate, ischema.filter_schema) }, restricted, ischema)
 
         if snap
-          all_data, all_deletes = load_files_for_snapshot(snap)
-          metrics.try(&.record_files_total(all_data.size))
-          kept = [] of DataFile
-          pruned = 0
-          all_data.each do |df|
-            if !norm_preds.empty? && FilePruner.can_prune?(df, ischema, spec, norm_preds)
-              pruned += 1
-            else
-              kept << df
-            end
+          names = columns || resolved_proj.try(&.map { |i| scan_schema[i].name })
+          request = ScanRequest.new(snap.snapshot_id, ischema, names, norm_preds, limit, snapshot_schema: pinned?, filtered: !restricted.nil?)
+          files = planned_files(request) || begin
+            total, kept, deletes = select_files(snap, ischema, norm_preds)
+            ScanFiles.new(kept, deletes, total - kept.size)
           end
-          metrics.try(&.record_files_pruned(pruned)) if pruned > 0
-          ScanPlan.new(
-            @store,
-            @table_path,
-            snap.snapshot_id,
-            scan_schema,
-            kept,
-            all_deletes,
-            pruned,
-            resolved_proj,
-            norm_preds,
-            limit,
-            meta_cache: @parquet_meta_cache,
-            metrics: metrics,
-            bloom_cache: bloom_cache,
-          )
-        else
-          ScanPlan.new(
-            @store,
-            @table_path,
-            nil,
-            scan_schema,
-            [] of DataFile,
-            [] of DataFile,
-            0,
-            resolved_proj,
-            norm_preds,
-            limit,
-            meta_cache: @parquet_meta_cache,
-            metrics: metrics,
-            bloom_cache: bloom_cache,
-          )
         end
+        scan_plan(files, snap, ischema, resolved_proj, norm_preds, limit, metrics, bloom_cache, metadata_columns, selected, restricted)
+      end
+
+      # Plans to read the rows that were appended after the snapshot `from`, up to the snapshot
+      # `to`, by default the current one, which has to descend from `from`. Rows that other
+      # operations added, changed, or deleted in between are not part of the result.
+      #
+      # ```
+      # last_seen = table.current_snapshot_id.not_nil!
+      # table.append([batch], pool: pool)
+      # stream = table.plan_incremental_scan(last_seen).open_stream(pool: pool)
+      # ```
+      #
+      # See `#plan_scan` for the other arguments.
+      def plan_incremental_scan(
+        from : Int64,
+        to : Int64? = nil,
+        columns : Array(String)? = nil,
+        predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
+        limit : Int64? = nil,
+        metrics : Arrow::Stats::ReadMetrics? = nil,
+        metadata_columns : Array(String) = [] of String,
+      ) : ScanPlan
+        return settled.plan_incremental_scan(from, to, columns, predicates, limit, metrics, metadata_columns) unless private_copy?
+        snap = to ? @metadata.snapshot_by_id(to) : snapshot
+        raise NotFoundError.new("Iceberg table #{@table_path.inspect} has no snapshot #{to || "to read"}", status_code: 404) unless snap
+        ischema = iceberg_schema
+        selected = ischema.select(columns) if columns
+        restricted = restricted_view(ischema)
+        norm_preds = restrict(predicates.map { |predicate| Literals.normalize(predicate, ischema.filter_schema) }, restricted, ischema)
+        request = ScanRequest.new(snap.snapshot_id, ischema, columns, norm_preds, limit, snapshot_schema: pinned?, filtered: !restricted.nil?, start_snapshot_id: from)
+        files = planned_files(request) || begin
+          total, kept = appended_files(from, snap, ischema, norm_preds)
+          ScanFiles.new(kept, [] of DataFile, total - kept.size)
+        end
+        scan_plan(files, snap, ischema, nil, norm_preds, limit, metrics, nil, metadata_columns, selected, restricted)
+      end
+
+      # Copy of this table in its newest state, which others that share the table cannot replace
+      # while a scan is planned.
+      private def settled : IcebergTable
+        refresh unless pinned?
+        file_reader
+        copy = dup
+        copy.private_copy = true
+        copy
+      end
+
+      # Files that a scan reads. `store` and `assigned` are given if a catalog planned it.
+      private record ScanFiles,
+        data : Array(DataFile),
+        deletes : Array(DataFile),
+        pruned : Int32,
+        store : ::ObjectStore? = nil,
+        assigned : Hash({String, Int64?}, Array(DataFile))? = nil
+
+      private def planned_files(request : ScanRequest) : ScanFiles?
+        found = @source.try(&.plan(@metadata, request)) || return
+        planned, store = found
+        assigned = {} of {String, Int64?} => Array(DataFile)
+        # Catalogs may return a file in parts.
+        planned.tasks.each { |task| assigned[task.data_file.key] = ((assigned[task.data_file.key]? || [] of DataFile) + task.delete_files).uniq(&.key) }
+        data = planned.tasks.map(&.data_file).uniq!(&.key)
+        ScanFiles.new(data, assigned.values.flatten.uniq!(&.key), 0, store, assigned)
+      end
+
+      private def scan_plan(
+        files : ScanFiles?,
+        snap : IcebergSnapshot?,
+        ischema : IcebergSchema,
+        projection : Array(Int32)?,
+        predicates : Array(Arrow::Predicate),
+        limit : Int64?,
+        metrics : Arrow::Stats::ReadMetrics?,
+        bloom_cache : Arrow::Stats::BloomFilterCache?,
+        metadata_columns : Array(String),
+        selected : IcebergSchema?,
+        restricted : RestrictedView?,
+      ) : ScanPlan
+        restricted.try(&.check(selected.try(&.fields) || projection.try(&.map { |i| ischema.fields[i] }) || ischema.fields))
+        if files
+          metrics.try(&.record_files_total(files.data.size + files.pruned))
+          metrics.try(&.record_files_pruned(files.pruned)) if files.pruned > 0
+          if store = files.store
+            reader = FileReader.new(store, Locations.new(store, @table_path, @metadata.location), @metadata, parquet_meta_cache, file_reader)
+          else
+            reader = file_reader
+          end
+        end
+        ScanPlan.new(
+          files.try(&.store) || @store,
+          @table_path,
+          snap.try(&.snapshot_id),
+          ischema.to_arrow_schema,
+          files.try(&.data) || [] of DataFile,
+          files.try(&.deletes) || [] of DataFile,
+          files.try(&.pruned) || 0,
+          projection,
+          predicates,
+          limit,
+          meta_cache: parquet_meta_cache,
+          metrics: metrics,
+          bloom_cache: bloom_cache,
+          iceberg_schema: ischema,
+          table_metadata: files ? @metadata : nil,
+          file_reader: reader,
+          metadata_columns: metadata_columns,
+          selected: selected,
+          assigned_deletes: files.try(&.assigned),
+          restricted: restricted,
+        )
+      end
+
+      # Number of data files that were appended after the snapshot `from` until `to`, and those
+      # that may hold rows matching `predicates`.
+      protected def appended_files(from : Int64, to : IcebergSnapshot, ischema : IcebergSchema, predicates : Array(Arrow::Predicate)) : {Int32, Array(DataFile)}
+        line = @metadata.ancestors(to.snapshot_id)
+        start = line.index { |s| s.snapshot_id == from }
+        # The first snapshot may have expired, but is still named by the one after it.
+        start = line.size if start.nil? && line.last?.try(&.parent_snapshot_id) == from
+        raise Error.new("Iceberg snapshot #{from} is not an ancestor of #{to.snapshot_id}") unless start
+        found = {} of {String, Int64?} => DataFile
+        line.first(start).reverse_each do |snapshot|
+          next unless snapshot.summary["operation"]?.try(&.downcase).in?("append", nil)
+          manifests = manifests_of(snapshot).select { |m| !m.deletes? && m.added_snapshot_id == snapshot.snapshot_id }
+          contents = Concurrently.map(@store, manifests) { |manifest| @cache.manifests.fetch(@store, locations, manifest, @metadata.all_fields) }
+          contents.each &.each do |entry|
+            found[entry.data_file.key] = entry.data_file if entry.status.added? && entry.snapshot_id == snapshot.snapshot_id && entry.data_file.data?
+          end
+        end
+        types = types_unlike(ischema)
+        {found.size, found.values.reject { |df| FilePruner.can_prune?(df, ischema, spec_of(df), predicates, types) }}
+      end
+
+      # Fields that the files of this table are described by, unless `schema` has the same.
+      private def types_unlike(schema : IcebergSchema) : IcebergSchema?
+        types = @metadata.all_fields
+        types unless types.same_values?(schema)
+      end
+
+      # Number of data files in `snap`, those that may hold rows matching `predicates`, and the
+      # delete files. Manifests without such data files are not read.
+      protected def select_files(snap : IcebergSnapshot, ischema : IcebergSchema, predicates : Array(Arrow::Predicate)) : {Int32, Array(DataFile), Array(DataFile)}
+        types = types_unlike(ischema)
+        if predicates.empty? || @cache.files?({snap.snapshot_id, snap.manifest_list}, @metadata.all_fields)
+          data, deletes = load_files_for_snapshot(snap)
+          return {data.size, data, deletes} if predicates.empty?
+          return {data.size, data.reject { |df| FilePruner.can_prune?(df, ischema, spec_of(df), predicates, types) }, deletes}
+        end
+        manifests = manifests_of(snap)
+        read = manifests.reject do |manifest|
+          spec = @metadata.partition_spec_by_id(manifest.partition_spec_id)
+          !manifest.deletes? && manifest.counted? && spec && ManifestPruner.can_prune?(manifest, spec, @metadata.all_fields, ischema, predicates)
+        end
+        if read.size == manifests.size
+          load_files_for_snapshot(snap)
+          return select_files(snap, ischema, predicates)
+        end
+        data, deletes = collect_files(read)
+        skipped = manifests.sum(&.live_files_count) - read.sum(&.live_files_count)
+        {data.size + skipped, data.reject { |df| FilePruner.can_prune?(df, ischema, spec_of(df), predicates, types) }, deletes}
       end
 
       # Builds a `ScanPlan` from any `Enumerable(Arrow::Predicate)` with file-level
@@ -1002,6 +847,7 @@ module Arrow
         columns : Array(String)? = nil,
         metrics : Arrow::Stats::ReadMetrics? = nil,
         bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
+        metadata_columns : Array(String) = [] of String,
       ) : ScanPlan
         plan_scan(
           projection: projection,
@@ -1010,325 +856,249 @@ module Arrow
           columns: columns,
           metrics: metrics,
           bloom_cache: bloom_cache,
+          metadata_columns: metadata_columns,
         )
       end
 
-      # Shared Parquet data-file writer + Iceberg bounds collector used by both
-      # `IcebergTable#append_snapshot` and `RestClient#append_batches`.
-      protected def self.stage_data_file(
-        store : ::ObjectStore,
-        table_path : String,
-        meta : IcebergTableMetadata,
-        batches : Array(Arrow::RecordBatch),
-        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
-        partition_values : Hash(String, String) = {} of String => String,
-        options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
-      ) : DataFile
-        cur_schema = meta.current_schema
-        spec = meta.default_partition_spec
-        write_schema = batches.first?.try(&.schema) || cur_schema.to_arrow_schema
+      # Bits of a snapshot id below its creation time.
+      private SNAPSHOT_ID_RANDOM_BITS = 21
 
-        part_tuple = partition_values.dup
-        if !spec.unpartitioned? && (first_batch = batches.find { |b| b.row_count > 0 })
-          first_row = first_batch.selection ? first_batch.selection.not_nil![0].to_i32 : 0
-          spec.fields.each do |pf|
-            next if part_tuple.has_key?(pf.name)
-            if src_field = cur_schema.field_by_id(pf.source_id)
-              if col_idx = first_batch.schema.index_of?(src_field.name)
-                val = StatsCollector.extract_value(first_batch[col_idx], first_row)
-                if pv = PartitionTransform.apply(pf.transform, val, src_field.to_arrow_type)
-                  part_tuple[pf.name] = pv
-                end
-              end
-            end
-          end
-        end
-
-        stats = StatsCollector.collect(batches, cur_schema)
-        rel_data_path = build_data_file_path(part_tuple)
-        written_bytes = Arrow::Dataset::ParquetIO.write_batches(
-          store,
-          resolve_store_path(table_path, rel_data_path),
-          write_schema,
-          batches,
-          pool: pool,
-          options: options,
-        )
-
-        DataFile.new(
-          file_path: rel_data_path,
-          record_count: stats.record_count,
-          file_size_in_bytes: written_bytes,
-          file_format: "PARQUET",
-          partition: part_tuple,
-          lower_bounds: stats.lower_bounds,
-          upper_bounds: stats.upper_bounds,
-          null_value_counts: stats.null_value_counts,
-        )
-      end
-
-      # Shared manifest + manifest-list + `IcebergSnapshot` stager used by both
-      # `IcebergTable#append_snapshot` and `RestClient#append_batches`.
-      protected def self.stage_append_snapshot(
-        store : ::ObjectStore,
-        table_path : String,
-        meta : IcebergTableMetadata,
-        data_file : DataFile,
-        parent_manifests : Array(ManifestFile),
-        timestamp_ms : Int64? = nil,
-      ) : {IcebergSnapshot, Array(ManifestFile)}
-        cur_schema = meta.current_schema
-        spec = meta.default_partition_spec
-        new_seq = meta.last_sequence_number + 1_i64
-        snap_ts = timestamp_ms || Time.utc.to_unix_ms
-        snap_id = next_snapshot_id(meta, snap_ts)
-        parent_snap = meta.current_snapshot
-
-        entry = ManifestEntry.new(
-          status: ManifestEntryStatus::Added,
-          snapshot_id: snap_id,
-          data_file: data_file,
-          sequence_number: new_seq,
-        )
-
-        manifest_rel_path = "metadata/snap-#{snap_id}-m0.avro"
-        mf, manifest_avro = ManifestFile.build_avro(
-          manifest_path: manifest_rel_path,
-          iceberg_schema: cur_schema,
-          partition_spec: spec,
-          sequence_number: new_seq,
-          snapshot_id: snap_id,
-          entries: [entry],
-        )
-        store.put(resolve_store_path(table_path, manifest_rel_path), manifest_avro)
-
-        manifests = parent_manifests.dup
-        manifests << mf
-
-        manifest_list_rel_path = "metadata/snap-#{snap_id}-manifest-list.avro"
-        mlist_avro = ManifestList.new(manifests).to_avro_ocf(
-          snapshot_id: snap_id,
-          parent_snapshot_id: parent_snap.try(&.snapshot_id),
-          sequence_number: new_seq,
-        )
-        store.put(resolve_store_path(table_path, manifest_list_rel_path), mlist_avro)
-
-        prev_total_records = parent_snap.try(&.summary["total-records"]?.try(&.to_i64?)) || 0_i64
-        prev_total_files = parent_snap.try(&.summary["total-data-files"]?.try(&.to_i64?)) || 0_i64
-        summary = {
-          "operation"        => "append",
-          "added-data-files" => "1",
-          "added-records"    => data_file.record_count.to_s,
-          "total-data-files" => (prev_total_files + 1_i64).to_s,
-          "total-records"    => (prev_total_records + data_file.record_count).to_s,
-        }
-
-        new_snap = IcebergSnapshot.new(
-          snapshot_id: snap_id,
-          parent_snapshot_id: parent_snap.try(&.snapshot_id),
-          sequence_number: new_seq,
-          timestamp_ms: snap_ts,
-          manifest_list: manifest_list_rel_path,
-          summary: summary,
-          schema_id: cur_schema.schema_id,
-        )
-        {new_snap, manifests}
-      end
-
-      protected def self.build_data_file_path(partition : Hash(String, String)) : String
-        fname = "part-#{UUID.random}.parquet"
-        prefix = Arrow::Dataset::StorePaths.hive_partition_prefix(partition)
-        Arrow::Dataset::StorePaths.join("data", prefix, fname)
-      end
-
-      @@last_snapshot_id = Atomic(Int64).new(0_i64)
-
+      # Returns an id above all existing ones. It has a random part because files are named
+      # after the snapshots of writers that do not know of each other.
       protected def self.next_snapshot_id(meta : IcebergTableMetadata, ts_ms : Int64) : Int64
-        max_existing = meta.snapshots.max_of?(&.snapshot_id) || 0_i64
-        floor_id = ts_ms > 0_i64 ? ts_ms : 1_i64
+        random = Random::Secure.rand(1_i64 << SNAPSHOT_ID_RANDOM_BITS)
+        newest = meta.snapshots.max_of?(&.snapshot_id) || 0_i64
+        timed = ts_ms.clamp(0_i64, 1_i64 << 41) << SNAPSHOT_ID_RANDOM_BITS
+        return timed + random if timed > newest
+        return newest + 1 + random if newest < Int64::MAX - (1_i64 << SNAPSHOT_ID_RANDOM_BITS)
+        # Other writers use arbitrary ids, so there may be no room above.
         loop do
-          prev = @@last_snapshot_id.get(:relaxed)
-          min_next = Math.max(max_existing, prev) + 1_i64
-          candidate = floor_id >= min_next ? floor_id : min_next
-          _, swapped = @@last_snapshot_id.compare_and_set(prev, candidate)
-          return candidate if swapped
+          candidate = Random::Secure.rand(Int64::MAX - 1) + 1
+          return candidate unless meta.snapshot_by_id(candidate)
         end
       end
 
       protected def self.resolve_store_path(table_path : String, rel_path : String) : String
-        Arrow::Dataset::StorePaths.resolve(table_path, rel_path)
+        Locations.join(table_path, rel_path)
       end
 
-      protected def self.metadata_file_path(table_path : String, version : Int32) : String
-        resolve_store_path(table_path, "metadata/v#{version}.metadata.json")
+      protected def self.metadata_file_path(table_path : String, version : Int32, compressed : Bool = false) : String
+        resolve_store_path(table_path, "metadata/v#{version}#{".gz" if compressed}.metadata.json")
+      end
+
+      # Path of the metadata of `version` if it exists.
+      private def self.existing_metadata(store : ::ObjectStore, table_path : String, version : Int32) : String?
+        paths = [metadata_file_path(table_path, version), metadata_file_path(table_path, version, compressed: true)]
+        first_existing(store, paths)
+      end
+
+      private def self.first_existing(store : ::ObjectStore, paths : Array(String)) : String?
+        found = Concurrently.map(store, paths) { |path| store.exists?(path) }
+        found.index(true).try { |i| paths[i] }
+      end
+
+      # Whether the version that follows `previous` is compressed. The new version has no say,
+      # so that concurrent writers always compete for the same name.
+      protected def self.compress_metadata?(previous : IcebergTableMetadata?) : Bool
+        previous.try(&.properties["write.metadata.compression-codec"]?).try(&.downcase) == "gzip"
+      end
+
+      protected def self.encode_metadata(meta : IcebergTableMetadata, compressed : Bool) : Bytes
+        return meta.to_json_string.to_slice unless compressed
+        io = IO::Memory.new
+        Compress::Gzip::Writer.open(io) { |gzip| gzip << meta.to_json_string }
+        io.to_slice
       end
 
       protected def self.version_hint_path(table_path : String) : String
         resolve_store_path(table_path, "metadata/version-hint.text")
       end
 
+      # `v3.metadata.json`, or `00003-<uuid>.metadata.json` as written by catalogs.
+      private METADATA_NAME = /\A(?:v(\d+)|(\d+)-.+?)(?:\.gz)?\.metadata\.json(?:\.gz)?\z/
+
+      # Whether the version after the metadata file at `path` has a predictable name.
+      protected def self.versioned_metadata?(path : String?) : Bool
+        !path.nil? && ::File.basename(path).matches?(/\Av\d+(?:\.gz)?\.metadata\.json\z/)
+      end
+
+      # Largest size of compressed metadata after decompression.
+      private MAX_METADATA_SIZE = 1 << 30
+
+      protected def self.parse_metadata(raw : Bytes, version : Int32, known : IcebergTableMetadata? = nil) : IcebergTableMetadata
+        IcebergTableMetadata.from_json_string(String.new(inflate_metadata(raw)), version, known)
+      end
+
+      # Contents of a metadata file that may be compressed.
+      protected def self.inflate_metadata(raw : Bytes) : Bytes
+        return raw unless raw.size > 2 && raw[0] == 0x1f && raw[1] == 0x8b
+        io = IO::Memory.new
+        Compress::Gzip::Reader.open(IO::Memory.new(raw, writable: false)) { |gzip| IO.copy(gzip, io, MAX_METADATA_SIZE) }
+        raise Arrow::Error.new("Iceberg metadata is larger than #{MAX_METADATA_SIZE} bytes") if io.size == MAX_METADATA_SIZE
+        io.to_slice
+      rescue ex : Compress::Gzip::Error | Compress::Deflate::Error | IO::Error
+        raise Arrow::Error.new("Failed to decompress Iceberg metadata: #{ex.message}", cause: ex)
+      end
+
       protected def self.extract_metadata_version(path : String) : Int32
-        base = ::File.basename(path)
-        if base =~ /\Av(\d+)\.metadata\.json\z/
-          $1.to_i
-        else
-          1
+        ::File.basename(path) =~ METADATA_NAME ? ($1? || $2).to_i? || 1 : 1
+      end
+
+      protected def self.load_latest_metadata_file(store : ::ObjectStore, table_path : String) : {IcebergTableMetadata, String}
+        Boundary.guard("metadata of #{table_path.inspect}") do
+          attempt = 0
+          loop do
+            attempt += 1
+            return find_latest_metadata_file(store, table_path)
+          rescue ex : ::ObjectStore::NotFoundError
+            # Old versions may get deleted while they are looked at.
+            raise ex if attempt == 3
+          end
         end
       end
 
-      # Atomic OCC metadata commit using `put_if_absent` on `metadata/v<N>.metadata.json`.
-      # Raises `ConflictError` if a concurrent writer already committed that version.
-      protected def self.commit_metadata(
-        store : ::ObjectStore,
-        table_path : String,
-        meta : IcebergTableMetadata,
-      ) : Nil
-        meta_path = metadata_file_path(table_path, meta.metadata_version)
-        unless store.put_if_absent(meta_path, meta.to_json_string.to_slice)
-          raise ConflictError.new(
-            "OCC conflict committing Iceberg metadata version #{meta.metadata_version} at #{meta_path.inspect}",
-            status_code: 409,
-            error_type: "CommitFailedException",
-          )
-        end
-        store.put(version_hint_path(table_path), meta.metadata_version.to_s.to_slice)
-      end
-
-      protected def self.load_latest_metadata(
-        store : ::ObjectStore,
-        table_path : String,
-        bypass_hint : Bool = false,
-      ) : IcebergTableMetadata
-        unless bypass_hint
-          hint = version_hint_path(table_path)
-          if raw_hint = store.get_if_exists(hint)
-            ver_str = String.new(raw_hint).strip
-            if ver = ver_str.to_i?
-              mpath = metadata_file_path(table_path, ver)
-              if raw_meta = store.get_if_exists(mpath)
-                return IcebergTableMetadata.from_json_string(String.new(raw_meta), metadata_version: ver)
-              end
-            end
+      private def self.find_latest_metadata_file(store : ::ObjectStore, table_path : String) : {IcebergTableMetadata, String}
+        # The hint is written after the version it names, and may lag behind or get lost.
+        if raw_hint = store.get_if_exists(version_hint_path(table_path))
+          hinted = String.new(raw_hint).strip.to_i?
+          if hinted && (path = existing_metadata(store, table_path, hinted))
+            return load_version(store, table_path, hinted, path)
           end
         end
 
-        meta_prefix = resolve_store_path(table_path, "metadata/")
-        entries = store.list(meta_prefix)
-        if entries.empty?
-          entries = store.list(resolve_store_path(table_path, "metadata"))
+        prefix = resolve_store_path(table_path, "metadata/")
+        entries = store.list(prefix)
+        entries = store.list(resolve_store_path(table_path, "metadata")) if entries.empty?
+        candidates = entries.map { |entry| ::File.basename(entry) }.select(&.matches?(METADATA_NAME))
+        if newest = candidates.select { |name| versioned_metadata?(name) }.max_by? { |name| extract_metadata_version(name) }
+          return load_version(store, table_path, extract_metadata_version(newest), resolve_store_path(table_path, "metadata/#{newest}"))
         end
 
-        best_ver = -1
-        entries.each do |entry|
-          base = ::File.basename(entry)
-          if base =~ /\Av(\d+)\.metadata\.json\z/
-            v = $1.to_i
-            best_ver = v if v > best_ver
+        # Files named by catalogs do not tell which of several with the same number was committed.
+        highest = candidates.max_of? { |name| extract_metadata_version(name) }
+        unless highest
+          # Listings of some stores miss new objects for a while.
+          if path = existing_metadata(store, table_path, 1)
+            return load_version(store, table_path, 1, path)
           end
-        end
-
-        if best_ver < 0
+          if former = former_metadata(store, table_path)
+            return load_version(store, table_path, *former)
+          end
           raise NotFoundError.new("Iceberg table metadata not found at #{table_path.inspect}", status_code: 404)
         end
-
-        mpath = metadata_file_path(table_path, best_ver)
-        IcebergTableMetadata.from_json_string(String.new(store.get(mpath)), metadata_version: best_ver)
+        candidates.select { |name| extract_metadata_version(name) == highest }.map { |name|
+          path = resolve_store_path(table_path, "metadata/#{name}")
+          {parse_metadata(store.get(path), highest), path}
+        }.max_by { |(meta, _)| meta.last_updated_ms }
       end
 
-      private def ensure_writable! : Nil
-        if sid = @pinned_snapshot_id
-          raise Error.new("Cannot mutate time-travel pinned Iceberg table #{@table_path.inspect} at snapshot #{sid}")
-        elsif ts = @pinned_as_of_timestamp_ms
-          raise Error.new("Cannot mutate time-travel pinned Iceberg table #{@table_path.inspect} as_of #{ts}")
-        end
+      # Newest metadata file where `Locations.former` tells, and its version.
+      private def self.former_metadata(store : ::ObjectStore, table_path : String) : {Int32, String}?
+        return unless directory = Locations.former(table_path, "metadata/")
+        names = store.list(directory).select { |path| path == "#{directory}#{::File.basename(path)}" && versioned_metadata?(path) }
+        names.map { |path| {extract_metadata_version(path), path} }.max_by?(&.[0])
       end
 
-      private def resolve_path(rel_path : String) : String
-        IcebergTable.resolve_store_path(@table_path, rel_path)
+      # Loads the newest version, given that `version` existed at `path`.
+      private def self.load_version(store : ::ObjectStore, table_path : String, version : Int32, path : String) : {IcebergTableMetadata, String}
+        version, newest = newest_version_from(store, table_path, version, path)
+        path = newest || path
+        {parse_metadata(store.get(path), version), path}
       end
 
-      private def parent_manifests(parent_snap : IcebergSnapshot?) : Array(ManifestFile)
-        return [] of ManifestFile unless parent_snap
-        key = {parent_snap.snapshot_id, parent_snap.manifest_list}
-        if cached = @snapshot_files_mutex.read { @manifest_list_cache[key]? }
-          return cached.dup
-        end
-        raw = @store.get(resolve_path(parent_snap.manifest_list))
-        parsed = ManifestList.parse(raw).manifests
-        @snapshot_files_mutex.write { @manifest_list_cache[key] = parsed }
-        parsed.dup
-      end
-
-      private def load_files_for_snapshot(snap : IcebergSnapshot) : {Array(DataFile), Array(DataFile)}
-        cache_key = {snap.snapshot_id, snap.manifest_list}
-        cached = @snapshot_files_mutex.read do
-          if (d = @snapshot_data_cache[cache_key]?) && (del = @snapshot_delete_cache[cache_key]?)
-            {d, del}
-          else
-            nil
+      # Newest version after `version`, which was seen at `path`, and its path. The path is
+      # `nil` if that version was deleted since, so that later ones cannot be found from it.
+      protected def self.newest_version_from(store : ::ObjectStore, table_path : String, version : Int32, path : String) : {Int32, String?}
+        Boundary.guard("metadata of #{table_path.inspect}") do
+          loop do
+            following = {false, true}.map { |compressed| metadata_file_path(table_path, version + 1, compressed) }
+            found = first_existing(store, following.to_a << path)
+            return {version, found} if found.nil? || found == path
+            version += 1
+            path = found
           end
         end
-        return cached if cached
+      end
 
-        raw_list = @store.get(resolve_path(snap.manifest_list))
-        mlist = ManifestList.parse(raw_list)
-        snap_schema = @metadata.schema_by_id(snap.schema_id) || @metadata.current_schema
+      protected getter metadata_path : String?
 
-        active_data = Hash(String, DataFile).new(initial_capacity: mlist.manifests.size)
-        active_deletes = Hash(String, DataFile).new
-        read_buf = Bytes.empty
+      # Makes `metadata` current unless a newer version is already loaded.
+      private def adopt(metadata : IcebergTableMetadata, path : String?, force : Bool = false) : IcebergTableMetadata
+        unless metadata.table_uuid == @metadata.table_uuid
+          raise Error.new("Iceberg table #{@table_path.inspect} was replaced by another table: open it again to use that one")
+        end
+        @adopt_lock.synchronize do
+          if force || metadata.metadata_version >= @metadata.metadata_version
+            @metadata = metadata
+            @metadata_path = path
+          end
+          @metadata
+        end
+      end
 
-        mlist.manifests.each do |mf|
-          raw_manifest, read_buf = Arrow::Dataset::FastParquetIO.read_small_file_into(
-            @store,
-            resolve_path(mf.manifest_path),
-            read_buf,
-          )
-          entries = ManifestFile.parse_entries(raw_manifest, snap_schema)
+      private def resolve_path(recorded : String) : String
+        locations.resolve(recorded)
+      end
+
+      private def locations : Locations
+        Locations.new(@store, @table_path, @metadata.location)
+      end
+
+      private def spec_of(file : DataFile) : IcebergPartitionSpec
+        file.partition_spec_id.try { |id| @metadata.partition_spec_by_id(id) } || @metadata.default_partition_spec
+      end
+
+      protected def file_reader : FileReader
+        reader = @file_reader
+        metadata = @metadata
+        return reader if reader && reader.metadata.same?(metadata)
+        @file_reader = FileReader.new(@store, locations, metadata, parquet_meta_cache, reader)
+      end
+
+      # Manifests of `snap`, which must not be modified.
+      protected def manifests_of(snap : IcebergSnapshot?) : Array(ManifestFile)
+        return [] of ManifestFile unless snap
+        key = {snap.snapshot_id, snap.manifest_list}
+        @cache.list?(key) || @cache.store_list(key, read_manifest_list(snap))
+      end
+
+      private def read_manifest_list(snap : IcebergSnapshot) : Array(ManifestFile)
+        if paths = snap.manifests
+          return paths.map do |path|
+            raw = Boundary.guard("manifest #{path.inspect}") { @store.get(resolve_path(path)) }
+            spec_id = ManifestFile.recorded_spec_id(raw) || @metadata.default_spec_id
+            manifest = ManifestFile.new(manifest_path: path, manifest_length: raw.size.to_i64, partition_spec_id: spec_id, sequence_number: 0_i64, added_snapshot_id: snap.snapshot_id)
+            manifest.uncounted!
+            manifest
+          end
+        end
+        raw = Boundary.guard("manifest list #{snap.manifest_list.inspect}") { @store.get(resolve_path(snap.manifest_list)) }
+        ManifestList.parse(raw).manifests
+      end
+
+      # Data and delete files of `snap`, which must not be modified.
+      protected def load_files_for_snapshot(snap : IcebergSnapshot) : TableCache::Files
+        key = {snap.snapshot_id, snap.manifest_list}
+        @cache.files?(key, @metadata.all_fields) || @cache.store_files(key, collect_files(manifests_of(snap)), @metadata.all_fields)
+      end
+
+      private def collect_files(manifests : Array(ManifestFile)) : TableCache::Files
+        data = Hash({String, Int64?}, DataFile).new
+        deletes = Hash({String, Int64?}, DataFile).new
+        locations = self.locations
+        schema = @metadata.all_fields
+        # The files that were added first come first.
+        manifests = manifests.reverse
+        contents = Concurrently.map(@store, manifests) { |manifest| @cache.manifests.fetch(@store, locations, manifest, schema) }
+        contents.each_with_index do |entries, i|
           entries.each do |entry|
-            target = (mf.deletes? || !entry.data_file.data?) ? active_deletes : active_data
-            case entry.status
-            when .added?, .existing?
-              target[entry.data_file.file_path] = entry.data_file
-            when .deleted?
-              target.delete(entry.data_file.file_path)
-            end
+            # Deleted entries only record what a snapshot removed.
+            next if entry.status.deleted?
+            file = entry.data_file
+            (manifests[i].deletes? || !file.data? ? deletes : data)[file.key] = file
           end
         end
-
-        data_files = active_data.values
-        delete_files = active_deletes.values
-        @snapshot_files_mutex.write do
-          @snapshot_data_cache[cache_key] = data_files
-          @snapshot_delete_cache[cache_key] = delete_files
-        end
-        {data_files, delete_files}
-      end
-
-      private def commit_snapshot(snap : IcebergSnapshot) : Nil
-        snaps = @metadata.snapshots.dup
-        snaps << snap
-
-        updated = IcebergTableMetadata.new(
-          table_uuid: @metadata.table_uuid,
-          location: @metadata.location,
-          schemas: @metadata.schemas.dup,
-          current_schema_id: @metadata.current_schema_id,
-          partition_specs: @metadata.partition_specs.dup,
-          default_spec_id: @metadata.default_spec_id,
-          last_sequence_number: snap.sequence_number,
-          last_updated_ms: snap.timestamp_ms,
-          last_column_id: @metadata.last_column_id,
-          last_partition_id: @metadata.last_partition_id,
-          current_snapshot_id: snap.snapshot_id,
-          snapshots: snaps,
-          format_version: 2,
-          metadata_version: @metadata.metadata_version + 1,
-          properties: @metadata.properties.dup,
-        )
-
-        IcebergTable.commit_metadata(@store, @table_path, updated)
-        @metadata = updated
+        {data.values, deletes.values}
       end
     end
   end

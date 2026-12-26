@@ -9,16 +9,27 @@ require "object-store"
 
 require "./arrow/iceberg/errors"
 require "./arrow/iceberg/schema"
+require "./arrow/iceberg/values"
 require "./arrow/iceberg/manifest"
 require "./arrow/iceberg/metadata"
 require "./arrow/iceberg/pruning"
+require "./arrow/iceberg/puffin"
+require "./arrow/iceberg/commit"
 require "./arrow/iceberg/table"
+require "./arrow/iceberg/manifest_pruning"
+require "./arrow/iceberg/table_rows"
+require "./arrow/iceberg/row_work"
+require "./arrow/iceberg/table_evolution"
+require "./arrow/iceberg/table_references"
+require "./arrow/iceberg/table_maintenance"
+require "./arrow/iceberg/metadata_tables"
+
 require "./arrow/iceberg/rest_catalog"
 
-# Apache Arrow ecosystem for Crystal, including pure-Crystal Apache Iceberg v2
-# table format and OpenAPI REST Catalog support in `Arrow::Iceberg`.
+# Apache Arrow ecosystem for Crystal, including pure-Crystal Apache Iceberg
+# table format (versions 1, 2, and 3) and OpenAPI REST Catalog support in `Arrow::Iceberg`.
 module Arrow
-  # Pure-Crystal Apache Iceberg v2 table format and OpenAPI REST Catalog
+  # Pure-Crystal Apache Iceberg table format (versions 1, 2, and 3) and OpenAPI REST Catalog
   # implementation over `ObjectStore`, `Arrow::Parquet`, `Arrow::Avro`, and
   # `Arrow::Dataset`.
   #
@@ -52,6 +63,6 @@ module Arrow
   # ```
   module Iceberg
     # Current semantic version of the `arrow-iceberg` shard.
-    VERSION = "1.0.0"
+    VERSION = "1.0.1"
   end
 end
