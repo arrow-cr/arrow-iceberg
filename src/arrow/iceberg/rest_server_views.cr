@@ -41,8 +41,8 @@ module Arrow
       # Raises unless a table or view can get the name `name`.
       private def check_available(ns : Array(String), name : String) : Nil
         raise missing_namespace(ns) unless @namespaces.has_key?(ns)
-        raise existing_table(ns, name) if @tables.has_key?({ns, name})
-        return unless @views.has_key?({ns, name})
+        raise existing_table(ns, name) if @tables.has_key?({ns, name}) || @missing_tables.has_key?({ns, name})
+        return unless @views.has_key?({ns, name}) || @missing_views.has_key?({ns, name})
         raise AlreadyExistsError.new("View already exists: #{ns.join('.')}.#{name}", status_code: 409, error_type: "AlreadyExistsException")
       end
 

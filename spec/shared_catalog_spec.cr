@@ -331,6 +331,35 @@ describe "Iceberg REST server" do
     end
   end
 
+  it "preserves a table whose metadata file is temporarily missing across unrelated writes" do
+    with_checked_pool do |_|
+      store = ObjectStore::MemoryObjectStore.new
+      state_path = "state/catalog.json"
+      meta_path = ""
+      saved_bytes = Bytes.empty
+      with_http_server(Server.new(store, state_path: state_path)) do |url|
+        catalog = client(url, store)
+        catalog.create_namespace("ns")
+        loaded = catalog.create_table("ns", "a", SCHEMA)
+        meta_path = loaded.metadata_location.partition("://")[2]
+        saved_bytes = store.get(meta_path)
+      end
+      # Hide table `a`'s metadata file, restart, perform an unrelated write
+      store.delete(meta_path)
+      with_http_server(Server.new(store, state_path: state_path)) do |url|
+        catalog = client(url, store)
+        catalog.create_namespace("other")
+        expect_raises(Ice::NotFoundError) { catalog.load_table("ns", "a") }
+      end
+      # Restore table `a`'s metadata file and restart — entry must still be present
+      store.put(meta_path, saved_bytes)
+      with_http_server(Server.new(store, state_path: state_path)) do |url|
+        catalog = client(url, store)
+        catalog.load_table("ns", "a").metadata.table_uuid.should_not be_empty
+      end
+    end
+  end
+
   it "answers repeated requests with the current state of a table" do
     store = ObjectStore::MemoryObjectStore.new
     with_http_server(Server.new(store)) do |url|

@@ -120,6 +120,13 @@ module Arrow
       @mutex = Sync::RWLock.new
       @namespaces = {} of Array(String) => Hash(String, String)
       @tables = {} of {Array(String), String} => StoredTable
+      # Entries whose metadata file was missing at load time; preserved across save_state
+      # so unrelated catalog writes never drop them permanently.
+      @missing_tables = {} of {Array(String), String} => String
+      @missing_views = {} of {Array(String), String} => String
+      # Active purge prefixes (purge_id => canonical prefix with trailing '/'),
+      # synchronized through CatalogState when shared_state is enabled.
+      @purging = {} of String => String
       # Store table paths currently being created/registered, so concurrent purges
       # and default_location cannot collide with in-flight table metadata writes.
       @pending_locations = {} of String => Int32
@@ -690,7 +697,7 @@ module Arrow
               error_type: "NoSuchNamespaceException",
             )
           end
-          has_tables = {@tables.keys, @views.keys}.any?(&.any? { |(tns, _)| tns == ns })
+          has_tables = {@tables.keys, @missing_tables.keys, @views.keys, @missing_views.keys}.any?(&.any? { |(tns, _)| tns == ns })
           has_children = @namespaces.keys.any? { |other| other.size > ns.size && other[0, ns.size] == ns }
           if has_tables || has_children
             raise ConflictError.new(
@@ -776,6 +783,7 @@ module Arrow
             @mutex.write do
               begin
                 check_available(ns, name)
+                check_not_purging!(pending_path)
               rescue ex
                 retract(nil, table)
                 raise ex
@@ -807,7 +815,10 @@ module Arrow
       # Records `path` as an in-flight table location under `@mutex` so concurrent purges
       # and `default_location` treat it as occupied until creation finishes.
       private def reserving_location(path : String, & : -> T) : T forall T
-        @mutex.write { @pending_locations[path] = (@pending_locations[path]? || 0) + 1 }
+        @mutex.write do
+          check_not_purging!(path)
+          @pending_locations[path] = (@pending_locations[path]? || 0) + 1
+        end
         begin
           yield
         ensure
@@ -821,12 +832,25 @@ module Arrow
         end
       end
 
+      # Raises `ConflictError` if `path` sits beneath any table path currently being purged.
+      private def check_not_purging!(path : String) : Nil
+        return if @purging.empty?
+        target = "#{StoreRoots.canonical(@store, path)}/"
+        if @purging.each_value.any? { |prefix| target.starts_with?(prefix) }
+          raise ConflictError.new("Location #{path.inspect} is currently being purged", status_code: 409, error_type: "CommitFailedException")
+        end
+      end
+
       # Location of a table without another one. Tables that were renamed keep theirs, and must
       # not share it with others, as maintenance deletes files that are not known to a table.
       private def default_location(ns : Array(String), name : String) : String
         location = "#{@warehouse_uri}/#{ns.join('/')}/#{name}"
         root = store_path_of(location, ns, name)
-        used = @pending_locations.has_key?(root) || @tables.each_value.any? { |table| table.store_table_path == root } || @views.each_value.any? { |view| view.metadata.location == location }
+        canonical = "#{StoreRoots.canonical(@store, root)}/"
+        used = @pending_locations.has_key?(root) ||
+               @purging.each_value.any? { |prefix| canonical.starts_with?(prefix) } ||
+               @tables.each_value.any? { |table| table.store_table_path == root } ||
+               @views.each_value.any? { |view| view.metadata.location == location }
         used ? "#{location}-#{UUID.random}" : location
       end
 
@@ -1003,6 +1027,16 @@ module Arrow
 
       private def handle_load_table(context : HTTP::Server::Context, ns : Array(String), name : String) : Nil
         stored = @mutex.read { @tables[{ns, name}]? }
+        if stored.nil? && (missing_loc = @mutex.read { @missing_tables[{ns, name}]? })
+          table = read_table(missing_loc, ns, name)
+          @mutex.write do
+            if @missing_tables[{ns, name}]? == missing_loc
+              @missing_tables.delete({ns, name})
+              @tables[{ns, name}] = table
+            end
+          end
+          stored = table
+        end
         unless stored
           write_error(context, 404, "NoSuchTableException", "Table does not exist: #{ns.join('.')}.#{name}")
           return
@@ -1083,7 +1117,10 @@ module Arrow
           # The client may not know that an earlier attempt succeeded.
           next if changes.any? { |(id, _, updates)| @tables[{id.namespace, id.name}]?.try { |table| repeated?(table.metadata, updates) } }
           # Everything is checked before anything is written.
-          changes.each { |(id, requirements, updates)| next_metadata(id.namespace, id.name, requirements, updates) }
+          changes.each do |(id, requirements, updates)|
+            changed = next_metadata(id.namespace, id.name, requirements, updates)
+            check_not_purging!(store_path_of(changed.location, id.namespace, id.name))
+          end
           written = {} of {Array(String), String} => StoredTable
           previous = {} of {Array(String), String} => StoredTable?
           begin
@@ -1173,6 +1210,7 @@ module Arrow
       private def handle_delete_table(context : HTTP::Server::Context, ns : Array(String), name : String) : Nil
         purge = context.request.query_params["purgeRequested"]?.try { |v| v.downcase == "true" } || false
         kept = [] of String
+        purge_id : String? = nil
         # Once the name is free, others can create a table at the same place, whose files must
         # not be found here.
         found = @mutex.read { @tables[{ns, name}]? } || raise missing_table(ns, name)
@@ -1181,12 +1219,19 @@ module Arrow
           st = @tables[{ns, name}]? || raise missing_table(ns, name)
           files = StoreRoots.files_below(@store, st.store_table_path) if purge && !st.same?(found)
           @tables.delete({ns, name})
+          if purge
+            pid = UUID.random.to_s
+            @purging[pid] = "#{StoreRoots.canonical(@store, st.store_table_path)}/"
+            purge_id = pid
+          end
           save_state
           if purge
             # Clients choose locations, so that one may contain others.
             kept = @tables.values.map(&.store_table_path)
+            @missing_tables.each { |(owner, tname), loc| kept << store_path_of(loc, owner, tname) }
             @pending_locations.each_key { |path| kept << path }
             @views.each { |(owner, view_name), view| kept << store_path_of(view.metadata.location, owner, view_name) }
+            @missing_views.each { |(owner, vname), loc| kept << store_path_of(loc, owner, vname) }
             kept = kept.map { |path| "#{StoreRoots.canonical(@store, path)}/" }
             # The state may have a name that extends this one.
             @state_path.try { |path| kept << "#{StoreRoots.canonical(@store, path)}/" << "#{StoreRoots.canonical(@store, path)}.d/" << "#{StoreRoots.canonical(@store, path)}.plans/" }
@@ -1194,11 +1239,23 @@ module Arrow
         end
 
         if purge
-          keys = files.reject do |key|
-            file = "#{StoreRoots.canonical(@store, key)}/"
-            kept.any? { |path| file.starts_with?(path) }
+          begin
+            keys = files.reject do |key|
+              file = "#{StoreRoots.canonical(@store, key)}/"
+              kept.any? { |path| file.starts_with?(path) }
+            end
+            @store.delete_many(keys) unless keys.empty?
+          ensure
+            if pid = purge_id
+              @mutex.write do
+                @purging.delete(pid)
+                begin
+                  save_state
+                rescue ConflictError | CommitStateUnknownError
+                end
+              end
+            end
           end
-          @store.delete_many(keys) unless keys.empty?
         end
 
         context.response.status_code = 204

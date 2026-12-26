@@ -17,6 +17,9 @@ module Arrow
         getter views : Hash(Name, String)
         # Identifies the latest changes, the newest first.
         getter changes : Array(String)
+        # Active purge prefixes (purge_id => canonical prefix with trailing '/'),
+        # shared across servers so concurrent commits beneath a purging path are rejected.
+        getter purging : Hash(String, String)
 
         private MAX_CHANGES = 20
 
@@ -26,6 +29,7 @@ module Arrow
           @tables = {} of Name => String,
           @views = {} of Name => String,
           @changes = [] of String,
+          @purging = {} of String => String,
         )
         end
 
@@ -34,7 +38,8 @@ module Arrow
             state = JSON.parse(String.new(raw))
             namespaces = state["namespaces"].as_a.to_h { |entry| {entry["namespace"].as_a.map(&.as_s), RestJson.strings(entry["properties"]?)} }
             changes = state["changes"]?.try(&.as_a.map(&.as_s)) || [] of String
-            new(state["version"]?.try(&.as_i64) || 0_i64, namespaces, locations(state["tables"]), locations(state["views"]?), changes)
+            purging = RestJson.strings(state["purging"]?)
+            new(state["version"]?.try(&.as_i64) || 0_i64, namespaces, locations(state["tables"]), locations(state["views"]?), changes, purging)
           end
         end
 
@@ -56,12 +61,13 @@ module Arrow
                 end
               end
             end
+            json.field("purging", @purging) unless @purging.empty?
           end
         end
 
         # This state as the change `id` after `earlier`.
         def after(earlier : CatalogState, id : String) : CatalogState
-          CatalogState.new(earlier.version + 1, @namespaces, @tables, @views, ([id] + earlier.changes).first(MAX_CHANGES))
+          CatalogState.new(earlier.version + 1, @namespaces, @tables, @views, ([id] + earlier.changes).first(MAX_CHANGES), @purging)
         end
 
         # `latest` with what was changed from `base` to this state, or `nil` if both changed
@@ -71,9 +77,10 @@ module Arrow
           namespaces = combine(base.namespaces, @namespaces, latest.namespaces) { false } || return
           tables = combine(base.tables, @tables, latest.tables) { |name, location| yield name, location } || return
           views = combine(base.views, @views, latest.views) { false } || return
+          purging = combine(base.purging, @purging, latest.purging) { false } || return
           return unless {tables, views}.all? { |known| known.each_key.all? { |(ns, _)| namespaces.has_key?(ns) } }
           return if tables.any? { |name, _| views.has_key?(name) }
-          CatalogState.new(latest.version, namespaces, tables, views, latest.changes)
+          CatalogState.new(latest.version, namespaces, tables, views, latest.changes, purging)
         end
 
         private def combine(base : Hash(K, V), ours : Hash(K, V), latest : Hash(K, V), & : K, V -> Bool) : Hash(K, V)? forall K, V
@@ -103,7 +110,9 @@ module Arrow
         path = @state_path || return
         # Until it is stored, nobody may learn of the change.
         @doubtful = true
-        state = CatalogState.new(@known.version, @namespaces.dup, @tables.transform_values(&.metadata_location), @views.transform_values(&.metadata_location), @known.changes)
+        all_tables = @missing_tables.merge(@tables.transform_values(&.metadata_location))
+        all_views = @missing_views.merge(@views.transform_values(&.metadata_location))
+        state = CatalogState.new(@known.version, @namespaces.dup, all_tables, all_views, @known.changes, @purging.dup)
         if @shared_state
           share(state, path)
         else
@@ -135,6 +144,14 @@ module Arrow
             return
           end
           merged = state.applied(@known, newest) { |name, location| based_on?(newest.tables[name], name, location) }
+          if merged && !merged.purging.empty?
+            conflict = state.tables.any? do |name, loc|
+              next false if @known.tables[name]? == loc
+              table_path = "#{StoreRoots.canonical(@store, store_path_of(loc, name[0], name[1]))}/"
+              merged.purging.each_value.any? { |prefix| table_path.starts_with?(prefix) }
+            end
+            merged = nil if conflict
+          end
           @known = newest
           break unless merged
           state = merged
@@ -188,10 +205,11 @@ module Arrow
       end
 
       # Makes `state` that of this server, reading only what differs.
-      # Tolerates a single missing table metadata file so one dangling entry
-      # cannot take down the entire catalog.
+      # Preserves entries whose metadata files are temporarily unreadable so
+      # unrelated writes never erase them from the catalog.
       private def install(state : CatalogState) : Nil
         tables = {} of {Array(String), String} => StoredTable
+        missing_tables = {} of {Array(String), String} => String
         state.tables.each do |(ns, name), location|
           held = @tables[{ns, name}]?
           if held && held.metadata_location == location
@@ -200,11 +218,12 @@ module Arrow
             begin
               tables[{ns, name}] = read_table(location, ns, name)
             rescue NotFoundError
-              # Skip missing metadata file rather than failing the whole catalog load.
+              missing_tables[{ns, name}] = location
             end
           end
         end
         views = {} of {Array(String), String} => StoredView
+        missing_views = {} of {Array(String), String} => String
         state.views.each do |(ns, name), location|
           held = @views[{ns, name}]?
           if held && held.metadata_location == location
@@ -213,10 +232,12 @@ module Arrow
             begin
               views[{ns, name}] = read_view(location, ns, name)
             rescue NotFoundError
+              missing_views[{ns, name}] = location
             end
           end
         end
         @namespaces, @tables, @views, @known = state.namespaces.dup, tables, views, state
+        @missing_tables, @missing_views, @purging = missing_tables, missing_views, state.purging.dup
       end
 
       private def load_state : Nil

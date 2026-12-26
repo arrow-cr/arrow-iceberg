@@ -2,6 +2,10 @@
 
 All notable changes to `arrow-iceberg` are documented in this file.
 
+## v1.0.6
+
+- Release v1.0.6: preserve temporarily missing catalog entries across save_state and coordinate purges via shared CatalogState (2026-12-26)
+
 ## v1.0.5
 
 - Release v1.0.5: close purge races on register/commit/shared_state and harden install (2026-12-26)
