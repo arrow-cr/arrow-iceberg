@@ -120,6 +120,9 @@ module Arrow
       @mutex = Sync::RWLock.new
       @namespaces = {} of Array(String) => Hash(String, String)
       @tables = {} of {Array(String), String} => StoredTable
+      # Store table paths currently being created/registered, so concurrent purges
+      # and default_location cannot collide with in-flight table metadata writes.
+      @pending_locations = {} of String => Int32
       @oauth_clients : Hash(String, String)
       @oauth_tokens = {} of String => IssuedToken
       @token_ttl : Time::Span
@@ -764,23 +767,43 @@ module Arrow
           return write_table_response(context, 200, ns, name, staged)
         end
         key = {ns, name}
+        pending_path = store_path_of(location, ns, name)
         stored = reserving([key]) do
-          @mutex.read { check_available(ns, name) }
-          # Do not hold the global catalog write lock while writing metadata to the store.
-          table = write_metadata(nil, MetadataChanges.apply(nil, updates), ns, name, locked: false)
-          @mutex.write do
-            begin
-              check_available(ns, name)
-            rescue ex
-              retract(nil, table)
-              raise ex
+          reserving_location(pending_path) do
+            @mutex.read { check_available(ns, name) }
+            # Do not hold the global catalog write lock while writing metadata to the store.
+            table = write_metadata(nil, MetadataChanges.apply(nil, updates), ns, name, locked: false)
+            @mutex.write do
+              begin
+                check_available(ns, name)
+              rescue ex
+                retract(nil, table)
+                raise ex
+              end
+              @tables[key] = table
+              keep({key => {nil, table}}) { check_available(ns, name) }
             end
-            @tables[key] = table
-            keep({key => {nil, table}}) { check_available(ns, name) }
+            table
           end
-          table
         end
         write_changed_table(context, ns, name, stored)
+      end
+
+      # Records `path` as an in-flight table location under `@mutex` so concurrent purges
+      # and `default_location` treat it as occupied until creation finishes.
+      private def reserving_location(path : String, & : -> T) : T forall T
+        @mutex.write { @pending_locations[path] = (@pending_locations[path]? || 0) + 1 }
+        begin
+          yield
+        ensure
+          @mutex.write do
+            if (n = @pending_locations[path]?) && n > 1
+              @pending_locations[path] = n - 1
+            else
+              @pending_locations.delete(path)
+            end
+          end
+        end
       end
 
       # Location of a table without another one. Tables that were renamed keep theirs, and must
@@ -788,7 +811,7 @@ module Arrow
       private def default_location(ns : Array(String), name : String) : String
         location = "#{@warehouse_uri}/#{ns.join('/')}/#{name}"
         root = store_path_of(location, ns, name)
-        used = @tables.each_value.any? { |table| table.store_table_path == root } || @views.each_value.any? { |view| view.metadata.location == location }
+        used = @pending_locations.has_key?(root) || @tables.each_value.any? { |table| table.store_table_path == root } || @views.each_value.any? { |view| view.metadata.location == location }
         used ? "#{location}-#{UUID.random}" : location
       end
 
@@ -1000,20 +1023,23 @@ module Arrow
           # The client may not know that an earlier attempt succeeded.
           next done if done && repeated?(done.metadata, updates)
           previous, changed = @mutex.read { {@tables[key]?, next_metadata(ns, name, requirements, updates)} }
-          # Commits to other tables do not wait for the store.
-          table = write_metadata(previous, changed, ns, name, locked: false)
-          @mutex.write do
-            current = @tables[key]?
-            # Another server may have found the new version already, and continued with it.
-            next table = current if current && (current.metadata_location == table.metadata_location || current.metadata.metadata_log.includes?(table.metadata_location))
-            unless current.same?(previous) && @namespaces.has_key?(ns) && !@views.has_key?(key)
-              retract(previous, table)
-              raise ConflictError.new("Table #{ns.join('.')}.#{name} was changed by another server", status_code: 409, error_type: "CommitFailedException")
+          commit_op = -> do
+            # Commits to other tables do not wait for the store.
+            table = write_metadata(previous, changed, ns, name, locked: false)
+            @mutex.write do
+              current = @tables[key]?
+              # Another server may have found the new version already, and continued with it.
+              next table = current if current && (current.metadata_location == table.metadata_location || current.metadata.metadata_log.includes?(table.metadata_location))
+              unless current.same?(previous) && @namespaces.has_key?(ns) && !@views.has_key?(key)
+                retract(previous, table)
+                raise ConflictError.new("Table #{ns.join('.')}.#{name} was changed by another server", status_code: 409, error_type: "CommitFailedException")
+              end
+              @tables[key] = table
+              keep({key => {previous, table}}) { }
             end
-            @tables[key] = table
-            keep({key => {previous, table}}) { }
+            table
           end
-          table
+          previous.nil? ? reserving_location(store_path_of(changed.location, ns, name)) { commit_op.call } : commit_op.call
         end
         write_changed_table(context, ns, name, stored)
       end
@@ -1137,6 +1163,7 @@ module Arrow
           if purge
             # Clients choose locations, so that one may contain others.
             kept = @tables.values.map(&.store_table_path)
+            @pending_locations.each_key { |path| kept << path }
             @views.each { |(owner, view_name), view| kept << store_path_of(view.metadata.location, owner, view_name) }
             kept = kept.map { |path| "#{StoreRoots.canonical(@store, path)}/" }
             # The state may have a name that extends this one.

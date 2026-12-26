@@ -292,6 +292,45 @@ describe "Iceberg REST server" do
     end
   end
 
+  it "does not purge metadata of a table being created beneath a dropped table" do
+    with_checked_pool do |_|
+      store = Hooked.new
+      with_http_server(Server.new(store)) do |url|
+        catalog = client(url, store)
+        catalog.create_namespace(["a"])
+        catalog.create_namespace(["a", "b"])
+        catalog.create_table(["a"], "b", SCHEMA)
+        entered = Channel(Nil).new(1)
+        other = Channel(Nil).new
+        store.hook = ->(operation : Symbol, path : String) do
+          return unless operation == :create && path.includes?("/a/b/c/")
+          store.hook = nil
+          entered.send(nil)
+          select
+          when other.receive?
+          when timeout(20.seconds)
+          end
+          nil
+        end
+        first = Channel(Exception?).new(1)
+        spawn do
+          catalog.create_table(["a", "b"], "c", SCHEMA)
+          first.send(nil)
+        rescue ex
+          first.send(ex)
+        end
+        entered.receive
+        # Wait until v1.metadata.json is written? Actually hook fires before put_if_absent;
+        # dropping a.b with purge must still keep a.b.c's pending path protected.
+        catalog.drop_table(["a"], "b", purge_requested: true)
+        other.close
+        first.receive.should be_nil
+        loaded = catalog.load_table(["a", "b"], "c")
+        store.exists?(loaded.metadata_location.partition("://")[2]).should be_true
+      end
+    end
+  end
+
   it "answers repeated requests with the current state of a table" do
     store = ObjectStore::MemoryObjectStore.new
     with_http_server(Server.new(store)) do |url|
