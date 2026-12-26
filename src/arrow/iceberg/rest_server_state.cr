@@ -188,15 +188,34 @@ module Arrow
       end
 
       # Makes `state` that of this server, reading only what differs.
+      # Tolerates a single missing table metadata file so one dangling entry
+      # cannot take down the entire catalog.
       private def install(state : CatalogState) : Nil
-        tables = state.tables.map do |(ns, name), location|
+        tables = {} of {Array(String), String} => StoredTable
+        state.tables.each do |(ns, name), location|
           held = @tables[{ns, name}]?
-          { {ns, name}, held && held.metadata_location == location ? held : read_table(location, ns, name) }
-        end.to_h
-        views = state.views.map do |(ns, name), location|
+          if held && held.metadata_location == location
+            tables[{ns, name}] = held
+          else
+            begin
+              tables[{ns, name}] = read_table(location, ns, name)
+            rescue NotFoundError
+              # Skip missing metadata file rather than failing the whole catalog load.
+            end
+          end
+        end
+        views = {} of {Array(String), String} => StoredView
+        state.views.each do |(ns, name), location|
           held = @views[{ns, name}]?
-          { {ns, name}, held && held.metadata_location == location ? held : read_view(location, ns, name) }
-        end.to_h
+          if held && held.metadata_location == location
+            views[{ns, name}] = held
+          else
+            begin
+              views[{ns, name}] = read_view(location, ns, name)
+            rescue NotFoundError
+            end
+          end
+        end
         @namespaces, @tables, @views, @known = state.namespaces.dup, tables, views, state
       end
 

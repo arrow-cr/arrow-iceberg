@@ -782,11 +782,26 @@ module Arrow
               end
               @tables[key] = table
               keep({key => {nil, table}}) { check_available(ns, name) }
+              verify_metadata_present!(key, nil, table)
             end
             table
           end
         end
         write_changed_table(context, ns, name, stored)
+      end
+
+      # With `shared_state`, another server process cannot see our in-memory `@pending_locations`
+      # and could purge a parent path while we wrote metadata. Verify the file still exists after
+      # publishing state so we never leave a dangling table entry in the shared catalog.
+      private def verify_metadata_present!(key : {Array(String), String}, previous : StoredTable?, table : StoredTable) : Nil
+        return unless @state_path
+        ns, name = key
+        meta_path = store_path_of(table.metadata_location, ns, name)
+        former = table.metadata_location.partition("://")[2]
+        return if @store.exists?(meta_path) || (former != meta_path && @store.exists?(former))
+        previous ? (@tables[key] = previous) : @tables.delete(key)
+        save_state
+        raise ConflictError.new("Table metadata for #{ns.join('.')}.#{name} was removed concurrently", status_code: 409, error_type: "CommitFailedException")
       end
 
       # Records `path` as an in-flight table location under `@mutex` so concurrent purges
@@ -826,16 +841,23 @@ module Arrow
         location = parsed["metadata-location"].as_s
         overwrite = parsed["overwrite"]?.try(&.as_bool?) || false
         key = {ns, name}
+        meta_path = store_path_of(location, ns, name)
         stored = reserving([key]) do
-          @mutex.read { check_available(ns, name) unless overwrite && @tables.has_key?(key) }
-          # Do not hold the global catalog write lock while reading metadata from the store.
-          table = read_table(location, ns, name)
-          @mutex.write do
-            check_available(ns, name) unless overwrite && @tables.has_key?(key)
-            @tables[key] = table
-            save_state
+          reserving_location(meta_path) do
+            @mutex.read { check_available(ns, name) unless overwrite && @tables.has_key?(key) }
+            # Do not hold the global catalog write lock while reading metadata from the store.
+            table = read_table(location, ns, name)
+            reserving_location(table.store_table_path) do
+              @mutex.write do
+                previous = @tables[key]?
+                check_available(ns, name) unless overwrite && !previous.nil?
+                @tables[key] = table
+                save_state
+                verify_metadata_present!(key, previous, table)
+              end
+            end
+            table
           end
-          table
         end
         write_changed_table(context, ns, name, stored)
       end
@@ -1023,7 +1045,7 @@ module Arrow
           # The client may not know that an earlier attempt succeeded.
           next done if done && repeated?(done.metadata, updates)
           previous, changed = @mutex.read { {@tables[key]?, next_metadata(ns, name, requirements, updates)} }
-          commit_op = -> do
+          reserving_location(store_path_of(changed.location, ns, name)) do
             # Commits to other tables do not wait for the store.
             table = write_metadata(previous, changed, ns, name, locked: false)
             @mutex.write do
@@ -1036,10 +1058,10 @@ module Arrow
               end
               @tables[key] = table
               keep({key => {previous, table}}) { }
+              verify_metadata_present!(key, previous, table)
             end
             table
           end
-          previous.nil? ? reserving_location(store_path_of(changed.location, ns, name)) { commit_op.call } : commit_op.call
         end
         write_changed_table(context, ns, name, stored)
       end

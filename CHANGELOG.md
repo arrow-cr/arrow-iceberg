@@ -2,6 +2,10 @@
 
 All notable changes to `arrow-iceberg` are documented in this file.
 
+## v1.0.5
+
+- Release v1.0.5: close purge races on register/commit/shared_state and harden install (2026-12-26)
+
 ## v1.0.3
 
 - Release v1.0.3: fix Opus 5.6 v1.0.2 re-review findings (2026-12-26)
