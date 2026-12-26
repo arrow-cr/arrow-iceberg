@@ -763,11 +763,21 @@ module Arrow
           staged = StoredTable.new(MetadataChanges.apply(nil, updates), "", store_path_of(location, ns, name))
           return write_table_response(context, 200, ns, name, staged)
         end
-        stored = changing({ns, name}) do
-          check_available(ns, name)
-          table = write_metadata(nil, MetadataChanges.apply(nil, updates), ns, name)
-          @tables[{ns, name}] = table
-          keep({ {ns, name} => {nil, table} }) { check_available(ns, name) }
+        key = {ns, name}
+        stored = reserving([key]) do
+          @mutex.read { check_available(ns, name) }
+          # Do not hold the global catalog write lock while writing metadata to the store.
+          table = write_metadata(nil, MetadataChanges.apply(nil, updates), ns, name, locked: false)
+          @mutex.write do
+            begin
+              check_available(ns, name)
+            rescue ex
+              retract(nil, table)
+              raise ex
+            end
+            @tables[key] = table
+            keep({key => {nil, table}}) { check_available(ns, name) }
+          end
           table
         end
         write_changed_table(context, ns, name, stored)
@@ -792,11 +802,16 @@ module Arrow
         check_names([name])
         location = parsed["metadata-location"].as_s
         overwrite = parsed["overwrite"]?.try(&.as_bool?) || false
-        stored = changing({ns, name}) do
-          check_available(ns, name) unless overwrite && @tables.has_key?({ns, name})
+        key = {ns, name}
+        stored = reserving([key]) do
+          @mutex.read { check_available(ns, name) unless overwrite && @tables.has_key?(key) }
+          # Do not hold the global catalog write lock while reading metadata from the store.
           table = read_table(location, ns, name)
-          @tables[{ns, name}] = table
-          save_state
+          @mutex.write do
+            check_available(ns, name) unless overwrite && @tables.has_key?(key)
+            @tables[key] = table
+            save_state
+          end
           table
         end
         write_changed_table(context, ns, name, stored)

@@ -255,6 +255,43 @@ describe "Iceberg REST server" do
     end
   end
 
+  it "loads another table while create_table waits for the store" do
+    with_checked_pool do |_|
+      store = Hooked.new
+      with_http_server(Server.new(store)) do |url|
+        catalog = client(url, store)
+        catalog.create_namespace("ns")
+        catalog.create_table("ns", "b", SCHEMA)
+        entered = Channel(Nil).new(1)
+        other = Channel(Nil).new
+        waited = false
+        store.hook = ->(operation : Symbol, path : String) do
+          return unless operation == :create && path.includes?("/a/")
+          store.hook = nil
+          entered.send(nil)
+          select
+          when other.receive?
+          when timeout(20.seconds)
+            waited = true
+          end
+          nil
+        end
+        first = Channel(Exception?).new(1)
+        spawn do
+          catalog.create_table("ns", "a", SCHEMA)
+          first.send(nil)
+        rescue ex
+          first.send(ex)
+        end
+        entered.receive
+        catalog.load_table("ns", "b").metadata.table_uuid.should_not be_empty
+        other.close
+        first.receive.should be_nil
+        waited.should be_false
+      end
+    end
+  end
+
   it "answers repeated requests with the current state of a table" do
     store = ObjectStore::MemoryObjectStore.new
     with_http_server(Server.new(store)) do |url|
