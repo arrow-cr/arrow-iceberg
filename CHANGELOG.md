@@ -2,6 +2,10 @@
 
 All notable changes to `arrow-iceberg` are documented in this file.
 
+## v1.0.8
+
+- Release v1.0.8: retract tentative transaction metadata before show on concurrent purge, add purge protection to handle_commit_view, and allow dropping missing views (2026-12-27)
+
 ## v1.0.7
 
 - Release v1.0.7: expire/clear stale purge markers, close remaining commit/transaction/view purge races, and protect missing table/view root directories (2026-12-27)

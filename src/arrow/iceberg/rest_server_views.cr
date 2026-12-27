@@ -37,7 +37,7 @@ module Arrow
             end
             view = restored
           end
-          write_view(context, view || find_view(ns, name))
+          write_view(context, view || @mutex.read { find_view(ns, name) })
         when "HEAD"   then context.response.status_code = @mutex.read { @views.has_key?({ns, name}) } ? 204 : 404
         when "POST"   then handle_commit_view(context, ns, name)
         when "DELETE" then handle_delete_view(context, ns, name)
@@ -107,9 +107,18 @@ module Arrow
             raise ConflictError.new("Requirement failed: view-uuid mismatch (expected #{requirement.uuid.inspect}, actual #{view.metadata.view_uuid.inspect})", status_code: 409, error_type: "CommitFailedException")
           end
           number = ::File.basename(view.metadata_location).to_i?(strict: false) || 0
-          changed = write_view_metadata(ViewMetadata.apply(view.metadata, updates), number + 1, ns, name)
+          next_meta = ViewMetadata.apply(view.metadata, updates)
+          if next_meta.location != view.metadata.location
+            check_not_purging!(store_path_of(next_meta.location, ns, name))
+          end
+          changed = write_view_metadata(next_meta, number + 1, ns, name)
           @views[{ns, name}] = changed
           save_state
+          if @state_path && !@store.exists?(store_path_of(changed.metadata_location, ns, name))
+            @views[{ns, name}] = view
+            save_state
+            raise ConflictError.new("View metadata for #{ns.join('.')}.#{name} was removed concurrently", status_code: 409, error_type: "CommitFailedException")
+          end
           changed
         end
         write_view(context, stored)
@@ -148,8 +157,9 @@ module Arrow
 
       private def handle_delete_view(context : HTTP::Server::Context, ns : Array(String), name : String) : Nil
         @mutex.write do
-          find_view(ns, name)
-          @views.delete({ns, name})
+          if @views.delete({ns, name}).nil? && @missing_views.delete({ns, name}).nil?
+            find_view(ns, name)
+          end
           save_state
         end
         context.response.status_code = 204

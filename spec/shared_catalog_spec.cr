@@ -425,6 +425,72 @@ describe "Iceberg REST server" do
     end
   end
 
+  it "retracts tentative transaction metadata without corrupting other tables on concurrent purge" do
+    with_checked_pool do |pool|
+      store = Hooked.new
+      state_path = "state/catalog.json"
+      with_http_server(Server.new(store, state_path: state_path, shared_state: true)) do |url_a|
+        with_http_server(Server.new(store, state_path: state_path, shared_state: true)) do |url_b|
+          cat_a = client(url_a, store)
+          cat_b = client(url_b, store)
+          cat_a.create_namespace(["a"])
+          cat_a.create_namespace(["a", "b"])
+          cat_a.create_namespace(["x"])
+          cat_a.create_table(["a"], "b", SCHEMA)
+          cat_a.create_table(["x"], "log", SCHEMA)
+          append(cat_a.open_table(["x"], "log"), pool, [1])
+
+          # Purge a.b right when server B writes its shared state file for the 2-table transaction
+          purged = false
+          store.hook = ->(op : Symbol, path : String) do
+            return if purged || op != :create || !path.includes?("state/catalog.json.d/")
+            purged = true
+            store.hook = nil
+            cat_a.drop_table(["a"], "b", purge_requested: true)
+            nil
+          end
+
+          # Transaction: update x.log + create a.b.c under a.b
+          expect_raises(Ice::ConflictError) do
+            cat_b.commit_transaction([
+              {Ice::TableIdentifier.new(["x"], "log"), NO_CHECKS, set("tx", "1")},
+              {Ice::TableIdentifier.new(["a", "b"], "c"), [Ice::TableRequirement.assert_create], [
+                Ice::TableUpdate.add_schema(Ice::IcebergSchema.from_arrow_schema(SCHEMA)),
+                Ice::TableUpdate.set_current_schema(-1),
+                Ice::TableUpdate.set_location("mem://warehouse/a/b/c"),
+              ]},
+            ])
+          end
+
+          # Subsequent append to x.log must succeed and never adopt retracted transaction metadata
+          append(cat_a.open_table(["x"], "log"), pool, [2])
+          ids(cat_a.open_table(["x"], "log"), pool).should eq([1, 2])
+          cat_a.load_table(["x"], "log").metadata.properties["tx"]?.should be_nil
+        end
+      end
+    end
+  end
+
+  it "allows dropping a missing view so its namespace can be deleted" do
+    with_checked_pool do |_|
+      store = ObjectStore::MemoryObjectStore.new
+      state_path = "state/catalog.json"
+      meta_path = ""
+      with_http_server(Server.new(store, state_path: state_path)) do |url|
+        catalog = client(url, store)
+        catalog.create_namespace("vns")
+        v = catalog.create_view("vns", "v1", SCHEMA, [Ice::ViewRepresentation.new("SELECT 1", "spark")])
+        meta_path = v.metadata_location.partition("://")[2]
+      end
+      store.delete(meta_path)
+      with_http_server(Server.new(store, state_path: state_path)) do |url|
+        catalog = client(url, store)
+        catalog.drop_view("vns", "v1")
+        catalog.drop_namespace("vns")
+      end
+    end
+  end
+
   it "answers repeated requests with the current state of a table" do
     store = ObjectStore::MemoryObjectStore.new
     with_http_server(Server.new(store)) do |url|

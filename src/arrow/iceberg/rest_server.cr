@@ -1199,7 +1199,6 @@ module Arrow
           end
           @tables.merge!(written)
           keep(written.map { |key, table| {key, {previous[key], table}} }.to_h) { }
-          written.each_value { |table| show(table) } if tentative
           if @state_path
             missing = written.any? do |key, table|
               ns, name = key
@@ -1210,9 +1209,11 @@ module Arrow
             if missing
               written.each_key { |key| (prev = previous[key]) ? (@tables[key] = prev) : @tables.delete(key) }
               save_state
+              written.each { |key, table| retract(previous[key], table) }
               raise ConflictError.new("Transaction metadata was removed concurrently", status_code: 409, error_type: "CommitFailedException")
             end
           end
+          written.each_value { |table| show(table) } if tentative
         end }
         context.response.status_code = 204
       end
