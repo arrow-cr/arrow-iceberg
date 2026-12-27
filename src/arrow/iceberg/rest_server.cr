@@ -832,11 +832,53 @@ module Arrow
         end
       end
 
+      # Maximum lifetime of a shared purge marker before it is treated as stale (if a server died mid-purge).
+      private PURGE_MARKER_TTL_MS = 300_000_i64
+
+      private def encode_purge_marker(prefix : String) : String
+        "#{Time.utc.to_unix_ms + PURGE_MARKER_TTL_MS}|#{prefix}"
+      end
+
+      private def active_purge_prefixes(purging : Hash(String, String) = @purging) : Array(String)
+        now = Time.utc.to_unix_ms
+        prefixes = [] of String
+        purging.each_value do |raw|
+          sep = raw.index('|')
+          next unless sep
+          expiry = raw[0, sep].to_i64?
+          next unless expiry && expiry > now
+          prefixes << raw[(sep + 1)..]
+        end
+        prefixes
+      end
+
+      private def prune_expired_purges! : Nil
+        return if @purging.empty?
+        now = Time.utc.to_unix_ms
+        @purging.reject! do |_, raw|
+          sep = raw.index('|')
+          next true unless sep
+          expiry = raw[0, sep].to_i64?
+          expiry.nil? || expiry <= now
+        end
+      end
+
+      # Derives the table/view root store path from a metadata file location so
+      # missing entries protect their entire directory (data + metadata).
+      private def table_root_of(metadata_location : String, ns : Array(String), name : String) : String
+        meta_path = store_path_of(metadata_location, ns, name)
+        if idx = meta_path.rindex("/metadata/")
+          meta_path[0, idx]
+        else
+          ::File.dirname(meta_path)
+        end
+      end
+
       # Raises `ConflictError` if `path` sits beneath any table path currently being purged.
       private def check_not_purging!(path : String) : Nil
         return if @purging.empty?
         target = "#{StoreRoots.canonical(@store, path)}/"
-        if @purging.each_value.any? { |prefix| target.starts_with?(prefix) }
+        if active_purge_prefixes.any? { |prefix| target.starts_with?(prefix) }
           raise ConflictError.new("Location #{path.inspect} is currently being purged", status_code: 409, error_type: "CommitFailedException")
         end
       end
@@ -847,10 +889,15 @@ module Arrow
         location = "#{@warehouse_uri}/#{ns.join('/')}/#{name}"
         root = store_path_of(location, ns, name)
         canonical = "#{StoreRoots.canonical(@store, root)}/"
+        if active_purge_prefixes.any? { |prefix| canonical.starts_with?(prefix) }
+          # Place the fallback at the warehouse root so it cannot sit beneath a purging namespace prefix.
+          return "#{@warehouse_uri}/#{name}-#{UUID.random}"
+        end
         used = @pending_locations.has_key?(root) ||
-               @purging.each_value.any? { |prefix| canonical.starts_with?(prefix) } ||
                @tables.each_value.any? { |table| table.store_table_path == root } ||
-               @views.each_value.any? { |view| view.metadata.location == location }
+               @missing_tables.any? { |(owner, tname), loc| table_root_of(loc, owner, tname) == root } ||
+               @views.each_value.any? { |view| view.metadata.location == location } ||
+               @missing_views.any? { |(owner, vname), loc| table_root_of(loc, owner, vname) == root }
         used ? "#{location}-#{UUID.random}" : location
       end
 
@@ -875,6 +922,7 @@ module Arrow
               @mutex.write do
                 previous = @tables[key]?
                 check_available(ns, name) unless overwrite && !previous.nil?
+                check_not_purging!(table.store_table_path)
                 @tables[key] = table
                 save_state
                 verify_metadata_present!(key, previous, table)
@@ -1079,7 +1127,9 @@ module Arrow
           # The client may not know that an earlier attempt succeeded.
           next done if done && repeated?(done.metadata, updates)
           previous, changed = @mutex.read { {@tables[key]?, next_metadata(ns, name, requirements, updates)} }
-          reserving_location(store_path_of(changed.location, ns, name)) do
+          new_location = previous.nil? || changed.location != previous.metadata.location
+          target_path = store_path_of(changed.location, ns, name)
+          commit_op = -> do
             # Commits to other tables do not wait for the store.
             table = write_metadata(previous, changed, ns, name, locked: false)
             @mutex.write do
@@ -1090,12 +1140,21 @@ module Arrow
                 retract(previous, table)
                 raise ConflictError.new("Table #{ns.join('.')}.#{name} was changed by another server", status_code: 409, error_type: "CommitFailedException")
               end
+              if new_location
+                begin
+                  check_not_purging!(target_path)
+                rescue ex
+                  retract(previous, table)
+                  raise ex
+                end
+              end
               @tables[key] = table
               keep({key => {previous, table}}) { }
               verify_metadata_present!(key, previous, table)
             end
             table
           end
+          new_location ? reserving_location(target_path) { commit_op.call } : commit_op.call
         end
         write_changed_table(context, ns, name, stored)
       end
@@ -1118,8 +1177,12 @@ module Arrow
           next if changes.any? { |(id, _, updates)| @tables[{id.namespace, id.name}]?.try { |table| repeated?(table.metadata, updates) } }
           # Everything is checked before anything is written.
           changes.each do |(id, requirements, updates)|
+            key = {id.namespace, id.name}
+            prev = @tables[key]?
             changed = next_metadata(id.namespace, id.name, requirements, updates)
-            check_not_purging!(store_path_of(changed.location, id.namespace, id.name))
+            if prev.nil? || changed.location != prev.metadata.location
+              check_not_purging!(store_path_of(changed.location, id.namespace, id.name))
+            end
           end
           written = {} of {Array(String), String} => StoredTable
           previous = {} of {Array(String), String} => StoredTable?
@@ -1137,6 +1200,19 @@ module Arrow
           @tables.merge!(written)
           keep(written.map { |key, table| {key, {previous[key], table}} }.to_h) { }
           written.each_value { |table| show(table) } if tentative
+          if @state_path
+            missing = written.any? do |key, table|
+              ns, name = key
+              meta_path = store_path_of(table.metadata_location, ns, name)
+              former = table.metadata_location.partition("://")[2]
+              !(@store.exists?(meta_path) || (former != meta_path && @store.exists?(former)))
+            end
+            if missing
+              written.each_key { |key| (prev = previous[key]) ? (@tables[key] = prev) : @tables.delete(key) }
+              save_state
+              raise ConflictError.new("Transaction metadata was removed concurrently", status_code: 409, error_type: "CommitFailedException")
+            end
+          end
         end }
         context.response.status_code = 204
       end
@@ -1213,7 +1289,21 @@ module Arrow
         purge_id : String? = nil
         # Once the name is free, others can create a table at the same place, whose files must
         # not be found here.
-        found = @mutex.read { @tables[{ns, name}]? } || raise missing_table(ns, name)
+        found = @mutex.read { @tables[{ns, name}]? }
+        if found.nil?
+          # Allow dropping a permanently missing table entry so its name and namespace can be cleaned up.
+          dropped_missing = changing({ns, name}) do
+            if @missing_tables.delete({ns, name})
+              save_state
+              true
+            else
+              false
+            end
+          end
+          raise missing_table(ns, name) unless dropped_missing
+          context.response.status_code = 204
+          return
+        end
         files = purge ? StoreRoots.files_below(@store, found.store_table_path) : [] of String
         changing({ns, name}) do
           st = @tables[{ns, name}]? || raise missing_table(ns, name)
@@ -1221,17 +1311,17 @@ module Arrow
           @tables.delete({ns, name})
           if purge
             pid = UUID.random.to_s
-            @purging[pid] = "#{StoreRoots.canonical(@store, st.store_table_path)}/"
+            @purging[pid] = encode_purge_marker("#{StoreRoots.canonical(@store, st.store_table_path)}/")
             purge_id = pid
           end
           save_state
           if purge
             # Clients choose locations, so that one may contain others.
             kept = @tables.values.map(&.store_table_path)
-            @missing_tables.each { |(owner, tname), loc| kept << store_path_of(loc, owner, tname) }
+            @missing_tables.each { |(owner, tname), loc| kept << table_root_of(loc, owner, tname) }
             @pending_locations.each_key { |path| kept << path }
             @views.each { |(owner, view_name), view| kept << store_path_of(view.metadata.location, owner, view_name) }
-            @missing_views.each { |(owner, vname), loc| kept << store_path_of(loc, owner, vname) }
+            @missing_views.each { |(owner, vname), loc| kept << table_root_of(loc, owner, vname) }
             kept = kept.map { |path| "#{StoreRoots.canonical(@store, path)}/" }
             # The state may have a name that extends this one.
             @state_path.try { |path| kept << "#{StoreRoots.canonical(@store, path)}/" << "#{StoreRoots.canonical(@store, path)}.d/" << "#{StoreRoots.canonical(@store, path)}.plans/" }

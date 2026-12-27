@@ -360,6 +360,71 @@ describe "Iceberg REST server" do
     end
   end
 
+  it "protects a missing table's root directory from purge and default_location collisions" do
+    with_checked_pool do |pool|
+      store = ObjectStore::MemoryObjectStore.new
+      state_path = "state/catalog.json"
+      meta_path = ""
+      saved_bytes = Bytes.empty
+      data_path = ""
+      with_http_server(Server.new(store, state_path: state_path)) do |url|
+        catalog = client(url, store)
+        catalog.create_namespace(["a"])
+        catalog.create_namespace(["a", "b"])
+        catalog.create_table(["a"], "b", SCHEMA)
+        loaded = catalog.create_table(["a", "b"], "c", SCHEMA)
+        append(catalog.open_table(["a", "b"], "c"), pool, [1])
+        reloaded = catalog.load_table(["a", "b"], "c")
+        meta_path = reloaded.metadata_location.partition("://")[2]
+        saved_bytes = store.get(meta_path)
+        data_path = store.list("warehouse/a/b/c/data").first
+      end
+      # Hide a.b.c's metadata, restart, purge parent a.b — a.b.c's data file must survive
+      store.delete(meta_path)
+      with_http_server(Server.new(store, state_path: state_path)) do |url|
+        catalog = client(url, store)
+        catalog.drop_table(["a"], "b", purge_requested: true)
+        store.exists?(data_path).should be_true
+      end
+      # Restore a.b.c and verify its rows are intact
+      store.put(meta_path, saved_bytes)
+      with_http_server(Server.new(store, state_path: state_path)) do |url|
+        catalog = client(url, store)
+        ids(catalog.open_table(["a", "b"], "c"), pool).should eq([1])
+      end
+    end
+  end
+
+  it "recovers from an interrupted purge and keeps live nested tables writable" do
+    with_checked_pool do |_|
+      store = ObjectStore::MemoryObjectStore.new
+      state_path = "state/catalog.json"
+      with_http_server(Server.new(store, state_path: state_path)) do |url|
+        catalog = client(url, store)
+        catalog.create_namespace(["a"])
+        catalog.create_namespace(["a", "b"])
+        catalog.create_table(["a", "b"], "c", SCHEMA)
+      end
+      # Inject an active purge marker for warehouse/a/b/ into the persisted state
+      raw = JSON.parse(String.new(store.get(state_path))).as_h
+      future = Time.utc.to_unix_ms + 60_000_i64
+      raw["purging"] = JSON::Any.new({"stale" => JSON::Any.new("#{future}|warehouse/a/b/")})
+      store.put(state_path, raw.to_json.to_slice)
+      # In shared_state mode, live nested table a.b.c stays writable and new default-location creates succeed
+      with_http_server(Server.new(store, state_path: state_path, shared_state: true)) do |url|
+        catalog = client(url, store)
+        catalog.commit_table(["a", "b"], "c", NO_CHECKS, set("k", "1"))
+        created = catalog.create_table(["a", "b"], "d", SCHEMA)
+        created.metadata.location.includes?("/a/b/").should be_false
+      end
+      # In single-server mode, restart clears stale purge markers immediately
+      with_http_server(Server.new(store, state_path: state_path)) do |url|
+        catalog = client(url, store)
+        catalog.create_table(["a", "b"], "e", SCHEMA).metadata.table_uuid.should_not be_empty
+      end
+    end
+  end
+
   it "answers repeated requests with the current state of a table" do
     store = ObjectStore::MemoryObjectStore.new
     with_http_server(Server.new(store)) do |url|

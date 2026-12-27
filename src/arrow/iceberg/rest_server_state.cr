@@ -110,6 +110,7 @@ module Arrow
         path = @state_path || return
         # Until it is stored, nobody may learn of the change.
         @doubtful = true
+        prune_expired_purges!
         all_tables = @missing_tables.merge(@tables.transform_values(&.metadata_location))
         all_views = @missing_views.merge(@views.transform_values(&.metadata_location))
         state = CatalogState.new(@known.version, @namespaces.dup, all_tables, all_views, @known.changes, @purging.dup)
@@ -145,12 +146,29 @@ module Arrow
           end
           merged = state.applied(@known, newest) { |name, location| based_on?(newest.tables[name], name, location) }
           if merged && !merged.purging.empty?
-            conflict = state.tables.any? do |name, loc|
-              next false if @known.tables[name]? == loc
-              table_path = "#{StoreRoots.canonical(@store, store_path_of(loc, name[0], name[1]))}/"
-              merged.purging.each_value.any? { |prefix| table_path.starts_with?(prefix) }
+            active = active_purge_prefixes(merged.purging)
+            unless active.empty?
+              table_conflict = state.tables.any? do |name, loc|
+                prev_loc = @known.tables[name]?
+                next false if prev_loc == loc
+                # Exempt updates to an existing table that stays in the same root directory.
+                if prev_loc && table_root_of(prev_loc, name[0], name[1]) == table_root_of(loc, name[0], name[1])
+                  next false
+                end
+                table_path = "#{StoreRoots.canonical(@store, table_root_of(loc, name[0], name[1]))}/"
+                active.any? { |prefix| table_path.starts_with?(prefix) }
+              end
+              view_conflict = state.views.any? do |name, loc|
+                prev_loc = @known.views[name]?
+                next false if prev_loc == loc
+                if prev_loc && table_root_of(prev_loc, name[0], name[1]) == table_root_of(loc, name[0], name[1])
+                  next false
+                end
+                view_path = "#{StoreRoots.canonical(@store, table_root_of(loc, name[0], name[1]))}/"
+                active.any? { |prefix| view_path.starts_with?(prefix) }
+              end
+              merged = nil if table_conflict || view_conflict
             end
-            merged = nil if conflict
           end
           @known = newest
           break unless merged
@@ -247,6 +265,11 @@ module Arrow
           newest_state(path, stored)
         end
         install(state)
+        # In single-server mode no prior process can still be purging; clear stale markers on startup.
+        if !@shared_state && !@purging.empty?
+          @purging.clear
+          save_state
+        end
         @doubtful = false
       end
 

@@ -25,7 +25,19 @@ module Arrow
           return true
         end
         case method
-        when "GET"    then write_view(context, @mutex.read { find_view(ns, name) })
+        when "GET"
+          view = @mutex.read { @views[{ns, name}]? }
+          if view.nil? && (missing_loc = @mutex.read { @missing_views[{ns, name}]? })
+            restored = read_view(missing_loc, ns, name)
+            @mutex.write do
+              if @missing_views[{ns, name}]? == missing_loc
+                @missing_views.delete({ns, name})
+                @views[{ns, name}] = restored
+              end
+            end
+            view = restored
+          end
+          write_view(context, view || find_view(ns, name))
         when "HEAD"   then context.response.status_code = @mutex.read { @views.has_key?({ns, name}) } ? 204 : 404
         when "POST"   then handle_commit_view(context, ns, name)
         when "DELETE" then handle_delete_view(context, ns, name)
@@ -71,9 +83,15 @@ module Arrow
         ]
         stored = @mutex.write do
           check_available(ns, name)
+          check_not_purging!(store_path_of(location, ns, name))
           view = write_view_metadata(ViewMetadata.apply(nil, updates), 0, ns, name)
           @views[{ns, name}] = view
           save_state
+          if @state_path && !@store.exists?(store_path_of(view.metadata_location, ns, name))
+            @views.delete({ns, name})
+            save_state
+            raise ConflictError.new("View metadata for #{ns.join('.')}.#{name} was removed concurrently", status_code: 409, error_type: "CommitFailedException")
+          end
           view
         end
         write_view(context, stored)
@@ -115,8 +133,14 @@ module Arrow
         stored = @mutex.write do
           check_available(ns, name)
           view = read_view(location, ns, name)
+          check_not_purging!(store_path_of(view.metadata.location, ns, name))
           @views[{ns, name}] = view
           save_state
+          if @state_path && !@store.exists?(store_path_of(view.metadata_location, ns, name))
+            @views.delete({ns, name})
+            save_state
+            raise ConflictError.new("View metadata for #{ns.join('.')}.#{name} was removed concurrently", status_code: 409, error_type: "CommitFailedException")
+          end
           view
         end
         write_view(context, stored)

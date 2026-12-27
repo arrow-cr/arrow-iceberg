@@ -2,6 +2,10 @@
 
 All notable changes to `arrow-iceberg` are documented in this file.
 
+## v1.0.7
+
+- Release v1.0.7: expire/clear stale purge markers, close remaining commit/transaction/view purge races, and protect missing table/view root directories (2026-12-27)
+
 ## v1.0.6
 
 - Release v1.0.6: preserve temporarily missing catalog entries across save_state and coordinate purges via shared CatalogState (2026-12-26)
