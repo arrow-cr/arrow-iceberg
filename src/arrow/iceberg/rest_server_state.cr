@@ -170,6 +170,17 @@ module Arrow
               merged = nil if table_conflict || view_conflict
             end
           end
+          # A purge that finished since `@known` may have deleted what this change refers to.
+          if merged
+            gone = { {state.tables, @known.tables}, {state.views, @known.views} }
+            merged = nil if gone.any? do |(ours, before)|
+                              ours.any? do |(ns, name), loc|
+                                before[{ns, name}]? != loc &&
+                                !@store.exists?(store_path_of(loc, ns, name)) &&
+                                !@store.exists?(loc.partition("://")[2])
+                              end
+                            end
+          end
           @known = newest
           break unless merged
           state = merged

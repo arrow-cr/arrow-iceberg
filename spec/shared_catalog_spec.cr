@@ -491,6 +491,63 @@ describe "Iceberg REST server" do
     end
   end
 
+  it "rejects a transaction in share before publishing when a concurrent purge deleted its metadata" do
+    with_checked_pool do |pool|
+      store = Hooked.new
+      state_path = "state/catalog.json"
+      with_http_server(Server.new(store, state_path: state_path, shared_state: true)) do |url_a|
+        with_http_server(Server.new(store, state_path: state_path, shared_state: true)) do |url_b|
+          cat_a = client(url_a, store)
+          cat_b = client(url_b, store)
+          cat_a.create_namespace(["a"])
+          cat_a.create_namespace(["a", "b"])
+          cat_a.create_namespace(["x"])
+          cat_a.create_table(["a"], "b", SCHEMA)
+          cat_a.create_table(["x"], "log", SCHEMA)
+          append(cat_a.open_table(["x"], "log"), pool, [1])
+
+          purged = false
+          appended = false
+          store.hook = ->(op : Symbol, path : String) do
+            return if purged || op != :create || !path.includes?("state/catalog.json.d/")
+            purged = true
+            store.hook = nil
+            cat_a.drop_table(["a"], "b", purge_requested: true)
+            # If B ever gets to publishing `state_path` after the purge, A appends to `x.log`.
+            store.hook = ->(op2 : Symbol, path2 : String) do
+              return if appended || op2 != :put || path2 != state_path
+              appended = true
+              store.hook = nil
+              append(cat_a.open_table(["x"], "log"), pool, [2])
+              nil
+            end
+            nil
+          end
+
+          begin
+            expect_raises(Ice::ConflictError) do
+              cat_b.commit_transaction([
+                {Ice::TableIdentifier.new(["x"], "log"), NO_CHECKS, set("tx", "1")},
+                {Ice::TableIdentifier.new(["a", "b"], "c"), [Ice::TableRequirement.assert_create], [
+                  Ice::TableUpdate.add_schema(Ice::IcebergSchema.from_arrow_schema(SCHEMA)),
+                  Ice::TableUpdate.set_current_schema(-1),
+                  Ice::TableUpdate.set_location("mem://warehouse/a/b/c"),
+                ]},
+              ])
+            end
+          ensure
+            store.hook = nil
+          end
+
+          # B's transaction was rejected in share before ever publishing `state_path`.
+          appended.should be_false
+          append(cat_a.open_table(["x"], "log"), pool, [3])
+          ids(cat_a.open_table(["x"], "log"), pool).should eq([1, 3])
+        end
+      end
+    end
+  end
+
   it "answers repeated requests with the current state of a table" do
     store = ObjectStore::MemoryObjectStore.new
     with_http_server(Server.new(store)) do |url|

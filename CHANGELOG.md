@@ -2,6 +2,10 @@
 
 All notable changes to `arrow-iceberg` are documented in this file.
 
+## v1.0.9
+
+- Release v1.0.9: verify metadata existence in share before publishing shared catalog state (2026-12-27)
+
 ## v1.0.8
 
 - Release v1.0.8: retract tentative transaction metadata before show on concurrent purge, add purge protection to handle_commit_view, and allow dropping missing views (2026-12-27)
